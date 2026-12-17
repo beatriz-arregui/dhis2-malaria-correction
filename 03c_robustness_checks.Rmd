@@ -1,0 +1,397 @@
+---
+title: "Malaria Incidence Pipeline — Step 03c: Robustness Checks"
+subtitle: "03c_robustness_checks.Rmd"
+author: "Beatriz Arregui-Gallego"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+## Overview
+
+Two analyses quoted in the manuscript that re-run parts of the pipeline
+without changing any estimate:
+
+| Section | Question | Quoted in | Table written |
+|---|---|---|---|
+| A | Would linear interpolation, or a naive method (carry-forward, the facility's monthly or annual mean), have been the better reconstruction? | Supplementary Note 3, Supplementary Table 5, Results (Validation and anomaly screening) | `03_imputation/tables/Table_CV_N3_vs_LinearInterp_AllGapLengths.xlsx` (copied by 04 as Supplementary Table 5), `Table_CV_N3_vs_LinearInterp_PairedWinRate.xlsx` |
+| B | Where does the Voronoi fallback denominator carry weight? | Results (Data completeness) | `02_qc/tables/Table_Voronoi_Fallback_Footprint_By_District.xlsx`, `Table_Paper_Voronoi_Footprint.xlsx` (copied by 04) |
+
+**This script changes nothing in the pipeline**: it re-runs the imputation
+machinery on *simulated* gaps and writes its own tables. If you skip it, the
+published incidence estimates are identical.
+
+**Run it after `03_structural_gap_imputation.Rmd`.** It reads what 01 and 03
+wrote to disk (`df_processed.rds`, `df_incidencia_n3_anual_us.xlsx`, the
+Voronoi file) and sources the same algorithm as 03 (Section 10 of
+`functions.R`), so it measures the production algorithm, not a copy of it.
+
+---
+
+## Setup
+
+```{r config}
+# functions.R must sit in the same folder as this script. If "cannot open file
+# 'functions.R'" appears, set the working directory to this folder: in RStudio,
+# Session > Set Working Directory > To Source File Location.
+source("functions.R")
+
+library(readxl)
+library(writexl)
+
+# =============================================================================
+# CONFIGURATION -- EDIT THE PATH BELOW BEFORE RUNNING THIS SCRIPT.
+# =============================================================================
+# Output folder of the whole pipeline: the same ruta_salida used in 00 and 01.
+ruta_salida <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/Bases_definitivas"
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+DIRS <- make_output_dirs(ruta_salida)
+```
+
+```{r load-inputs}
+df_processed <- leer_salida(file.path(DIRS$intermediates, "df_processed.rds"),
+                            "Section A (run 01_incidence_pipeline.Rmd)")
+df_incidencia_n3_anual_us <- leer_salida(
+  file.path(DIRS$imp_tables, "df_incidencia_n3_anual_us.xlsx"),
+  "Section B (run 03_structural_gap_imputation.Rmd)")
+voronoi_full <- leer_voronoi(DIRS)
+
+cat("Inputs loaded.\n")
+cat("  df_processed rows :", nrow(df_processed), "\n")
+```
+
+---
+
+## A — N3 against linear interpolation and naive methods
+
+**Question.** Short gaps (1-3 months) are corrected by linear interpolation in
+the N1-to-N2 step; internal gaps of four months or more get the full N3
+reconstruction. Would it have been better to extend N3 to the short gaps too —
+or, put the other way, is linear interpolation actually the stronger method?
+
+Both methods are evaluated on the *identical* simulated gaps, which allows a
+paired comparison month by month: for each withheld month, which method was
+closer to the truth. Four- to six-month gaps are included for comparison, not
+as a production candidate — interpolation is never applied to gaps of four
+months or more in production. The linear-interpolation baseline
+mirrors `process_statistics()`'s `na.approx` step exactly (`functions.R`).
+All methods are scored on both age groups combined (under-5 plus >=5 cases of
+the same facility-month), on the facilities of Table 1, as its N3 rows are.
+
+The result is reported in **Supplementary Note 3** and Supplementary Table 5:
+linear interpolation is more accurate for gaps of one to three months; for
+gaps of four to six months N3 ranks the withheld values slightly better, with
+similar absolute errors, and only N3 follows the seasonal pattern within the
+gap. Exported as
+`Table_CV_N3_vs_LinearInterp_AllGapLengths.xlsx` and
+`Table_CV_N3_vs_LinearInterp_PairedWinRate.xlsx`.
+
+```{r cv_n3_vs_linear_interp}
+cv_n3_vs_linear_interp <- function(df_processed,
+                                   completeness_threshold = 0.95,
+                                   gap_lengths = c(1, 2, 3, 4, 6),
+                                   seed        = 42) {
+
+  set.seed(seed)
+  cat("\n=== N3 (district ratio + seasonal profile) vs LINEAR INTERPOLATION (N2 method) ===\n\n")
+
+  muestra <- seleccionar_muestra_cv(df_processed,
+                                    completeness_threshold = completeness_threshold,
+                                    sample_prop            = 0.20)
+  if (nrow(muestra$hfs_ok) == 0) {
+    cat("No high-completeness facilities found.\n")
+    return(invisible(NULL))
+  }
+  hfs_val <- muestra$hfs_val
+  cat("Facilities eligible:", nrow(muestra$hfs_ok),
+      "| selected (20% stratified by province):", nrow(hfs_val), "\n\n")
+  comp_cache <- new.env()   # leave-one-out comparators, reused across gap lengths
+
+  results_list <- lapply(gap_lengths, function(gl) {
+
+    cat(sprintf("-- Gap length: %d month(s) --\n", gl))
+
+    # US is not unique across districts -- a physical row id, assigned once
+    # here and carried through every branch below, makes the paired join exact.
+    df_sim_n2 <- preparar_n2_simulado(simular_huecos_cv(df_processed, hfs_val, gl)) %>%
+      mutate(row_id = row_number())
+    cat("  Facilities with a simulated gap placed:",
+        df_sim_n2 %>% filter(simulated_gap) %>% distinct(US) %>% nrow(),
+        "/", nrow(hfs_val), "\n")
+
+    cat("  [N3] Running leave-one-out district imputation (both age groups)...\n")
+    df_n3_sim <- imputar_loo_distrito(df_sim_n2, df_processed, edades = c("m", "M"),
+                                      cache = comp_cache)
+
+    # Linear interpolation - mirrors process_statistics()'s na.approx step,
+    # for each age group.
+    cat("  [Linear interp] Applying na.approx to the same simulated gap...\n")
+    interp_edad <- function(.x, ag) {
+      n2 <- .x[[paste0("N2", ag)]]
+      if (!any(.x$simulated_gap, na.rm = TRUE)) return(n2)
+      # Treat the simulated gap as an ordinary active-period run with its
+      # value withheld (as a genuine short anomalous-zero run is in
+      # production), not as inactive_structural (only the shared simulation
+      # marks it that way, so the N3 side can find it). Any other real
+      # structural gap on this facility stays excluded, so na.approx never
+      # bridges across it.
+      active_for_interp <- !.x[[paste0("fuera_operacion_", ag)]] &
+                           (!.x[[paste0("inactive_structural_", ag)]] | .x$simulated_gap)
+      tmp <- n2
+      tmp[!active_for_interp] <- NA
+      tmp <- zoo::na.approx(tmp, na.rm = FALSE, rule = 2)
+      tmp[!active_for_interp] <- NA
+      tmp
+    }
+    df_interp_sim <- df_sim_n2 %>%
+      group_by(Provincia, Distrito, US) %>%
+      arrange(Fecha) %>%
+      group_modify(function(.x, .y) {
+        .x$N2m_interp <- interp_edad(.x, "m")
+        .x$N2M_interp <- interp_edad(.x, "M")
+        .x
+      }) %>%
+      ungroup()
+
+    cat("  [Naive] LOCF / monthly mean / annual mean...\n")
+    df_naive_sim <- baselines_ingenuos(baselines_ingenuos(df_sim_n2, "m"), "M")
+
+    # Both age groups combined, as in the N3 rows of Table 1: a gap-month is
+    # scored only where the >=5 truth is reliable too (truth_ok_M), and truth
+    # and every estimate are the under-5 plus the >=5 value.
+    por_id <- function(d, cols) d %>% dplyr::select(row_id, dplyr::all_of(cols))
+    df_b <- df_sim_n2 %>%
+      dplyr::select(Provincia, Distrito, US, Fecha, row_id, simulated_gap,
+                    truth_ok_M, N2m_true, N2M_true) %>%
+      dplyr::left_join(por_id(df_n3_sim, c("N3m", "N3M")), by = "row_id") %>%
+      dplyr::left_join(por_id(df_interp_sim, c("N2m_interp", "N2M_interp")), by = "row_id") %>%
+      dplyr::left_join(por_id(df_naive_sim, c("N2m_locf", "N2M_locf", "N2m_mMean",
+                                               "N2M_mMean", "N2m_aMean", "N2M_aMean")),
+                       by = "row_id") %>%
+      dplyr::mutate(
+        ok_b       = simulated_gap & dplyr::coalesce(truth_ok_M, FALSE),
+        N2b_true   = dplyr::if_else(ok_b, N2m_true + N2M_true, NA_real_),
+        N3b        = N3m + N3M,
+        interp_b   = N2m_interp + N2M_interp,
+        locf_b     = N2m_locf + N2M_locf,
+        mMean_b    = N2m_mMean + N2M_mMean,
+        aMean_b    = N2m_aMean + N2M_aMean)
+
+    metodos <- c(N3b      = "N3 (district ratio + seasonal profile)",
+                 interp_b = "Linear interpolation (N2 method)",
+                 locf_b   = "LOCF",
+                 mMean_b  = "Facility monthly mean",
+                 aMean_b  = "Facility annual mean")
+    puntuar <- function(d) dplyr::bind_rows(lapply(names(metodos), function(col)
+      metricas_metodo(d, col, metodos[[col]], gl, truth_col = "N2b_true")))
+
+    out <- puntuar(df_b)
+    print(out)
+
+    # Common set: only the withheld months that every method reconstructed,
+    # and for N3 only whole simulated gaps (in both age groups), as the
+    # whole-gap rule does in production, so every method is scored on the
+    # same months.
+    ids_n3_entero <- df_b %>%
+      dplyr::filter(simulated_gap) %>%
+      dplyr::group_by(Provincia, Distrito, US) %>%
+      dplyr::filter(all(!is.na(N3m)), all(!is.na(N3M))) %>%
+      dplyr::ungroup() %>%
+      dplyr::pull(row_id)
+    comunes <- df_b %>%
+      dplyr::filter(!is.na(N2b_true),
+                    dplyr::if_all(dplyr::all_of(names(metodos)), ~ !is.na(.x)),
+                    row_id %in% ids_n3_entero) %>%
+      dplyr::pull(row_id)
+    out_comun <- puntuar(dplyr::filter(df_b, !simulated_gap | row_id %in% comunes))
+    cat(sprintf("  Common set: %d gap-months scored by every method\n", length(comunes)))
+    print(out_comun)
+
+    # Paired comparison - N3 vs linear interp on the SAME withheld months
+    paired <- df_b %>%
+      dplyr::filter(!is.na(N2b_true), !is.na(N3b), !is.na(interp_b)) %>%
+      dplyr::mutate(err_n3 = abs(N3b - N2b_true), err_interp = abs(interp_b - N2b_true))
+
+    win_rate <- if (nrow(paired) > 0) round(100 * mean(paired$err_n3 <  paired$err_interp), 1) else NA_real_
+    tie_rate <- if (nrow(paired) > 0) round(100 * mean(paired$err_n3 == paired$err_interp), 1) else NA_real_
+    cat(sprintf("  Paired comparison (n=%d): N3 has lower error in %s%% of gaps, ties in %s%%\n\n",
+                nrow(paired), win_rate, tie_rate))
+
+    list(
+      metrics        = out,
+      metrics_common = out_comun,
+      paired_summary = data.frame(Gap_Length = gl, n_paired = nrow(paired),
+                                   Pct_N3_Wins = win_rate, Pct_Ties = tie_rate)
+    )
+  })
+
+  metrics_all <- dplyr::bind_rows(lapply(results_list, `[[`, "metrics")) %>%
+    mutate(Method = factor(Method, levels = c(
+      "N3 (district ratio + seasonal profile)",
+      "Linear interpolation (N2 method)",
+      "LOCF", "Facility monthly mean", "Facility annual mean"
+    ))) %>%
+    arrange(Gap_Length, Method)
+
+  paired_all <- dplyr::bind_rows(lapply(results_list, `[[`, "paired_summary"))
+
+  metrics_common_all <- dplyr::bind_rows(lapply(results_list, `[[`, "metrics_common")) %>%
+    mutate(Method = factor(Method, levels = levels(metrics_all$Method))) %>%
+    arrange(Gap_Length, Method)
+
+  cat("\n=== Summary: all methods, all gap lengths ===\n")
+  print(metrics_all)
+  cat("\n=== Same, on the common set of gap-months (Supplementary Table 5) ===\n")
+  print(metrics_common_all)
+  cat("\n=== Paired win-rate: N3 vs linear interpolation, same withheld months ===\n")
+  print(paired_all)
+
+  list(metrics = metrics_all, metrics_common = metrics_common_all, paired = paired_all)
+}
+
+cv_n3_vs_interp_results <- cv_n3_vs_linear_interp(df_processed, gap_lengths = c(1, 2, 3, 4, 5, 6))
+
+# First sheet = common set of gap-months (Supplementary Table 5); second
+# sheet = each method scored on its own reconstructed months.
+write_xlsx(list(common_set           = cv_n3_vs_interp_results$metrics_common,
+                each_method_own_gaps = cv_n3_vs_interp_results$metrics),
+           file.path(DIRS$imp_tables, "Table_CV_N3_vs_LinearInterp_AllGapLengths.xlsx"))
+cat("OK Table_CV_N3_vs_LinearInterp_AllGapLengths.xlsx\n")
+
+write_xlsx(cv_n3_vs_interp_results$paired,
+           file.path(DIRS$imp_tables, "Table_CV_N3_vs_LinearInterp_PairedWinRate.xlsx"))
+cat("OK Table_CV_N3_vs_LinearInterp_PairedWinRate.xlsx\n")
+```
+
+---
+
+## B — Voronoi fallback footprint
+
+```{r voronoi-join-key}
+## The N3 facility-years are joined to the Voronoi file. US is not unique
+## nationally, so the key is the full facility identity plus the year, and the
+## join is checked for duplicated keys.
+join_key <- c("Provincia", "Distrito", "US", "Ano")
+stopifnot("Provincia, Distrito, US and Ano must be present in both tables" =
+            all(join_key %in% names(df_incidencia_n3_anual_us)) &&
+            all(join_key %in% names(voronoi_full)))
+avisar_duplicados <- function(df) {
+  dup <- df %>% dplyr::count(dplyr::across(dplyr::all_of(join_key))) %>% dplyr::filter(n > 1)
+  if (nrow(dup) > 0)
+    warning(sprintf("%d join key(s) matched more than once -- do NOT trust the results below.",
+                    nrow(dup)))
+  invisible(df)
+}
+```
+
+Where does the Voronoi population fallback carry real weight, and is it ever
+unchecked locally? Results (Data completeness) quotes the national share of N3
+cases on a Voronoi denominator and the largest district share (copied by 04).
+
+Produces `Table_Voronoi_Fallback_Footprint_By_District.xlsx` and
+`Table_Paper_Voronoi_Footprint.xlsx`.
+
+```{r voronoi-fallback-footprint}
+voronoi_full <- voronoi_full %>%
+  mutate(
+    official_valid = !is.na(Population) & Population > 0,
+    ## Mirrors population_definitiva's own coalesce rule exactly
+    ## (run_voronoi_pipeline() in 00b): Voronoi used iff GPS-eligible, official
+    ## population missing/<=0, and population_definitiva resolved.
+    used_voronoi   = tiene_gps & !official_valid &
+                      !is.na(population_definitiva) & population_definitiva > 0,
+    has_both_denom = tiene_gps & official_valid &
+                      !is.na(population_voronoi) & population_voronoi > 0
+  )
+
+cat(sprintf("Facility-years using the Voronoi fallback in production: %d (%d facilities)\n",
+            sum(voronoi_full$used_voronoi), n_distinct(voronoi_full$US[voronoi_full$used_voronoi])))
+
+# Study period only (Ano <= MAX_ANO), as every other national total in the
+# paper; the annual facility table also carries the incomplete final year.
+df_joined <- df_incidencia_n3_anual_us %>%
+  dplyr::filter(as.numeric(as.character(Ano)) <= MAX_ANO) %>%
+  inner_join(
+    voronoi_full %>% dplyr::select(dplyr::all_of(join_key), used_voronoi, has_both_denom),
+    by = join_key
+  )
+avisar_duplicados(df_joined)
+
+footprint <- df_joined %>%
+  group_by(Provincia, Distrito) %>%
+  summarise(
+    n_facilities_total       = n_distinct(US),
+    n_facilities_voronoi     = n_distinct(US[used_voronoi]),
+    n_facility_years_total   = n(),
+    n_facility_years_voronoi = sum(used_voronoi),
+    Total_Cases_N3           = sum(Annual_Cases_N3, na.rm = TRUE),
+    Cases_N3_From_Voronoi    = sum(Annual_Cases_N3[used_voronoi], na.rm = TRUE),
+    n_facilities_local_validation = n_distinct(US[has_both_denom]),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Pct_Facilities_Voronoi = round(100 * n_facilities_voronoi / n_facilities_total, 1),
+    Pct_Cases_From_Voronoi = round(100 * Cases_N3_From_Voronoi / pmax(Total_Cases_N3, 1), 1),
+    Unvalidated_Locally    = n_facilities_voronoi > 0 & n_facilities_local_validation == 0
+  ) %>%
+  arrange(desc(Pct_Cases_From_Voronoi))
+
+cat("\n--- Districts exposed to the Voronoi fallback (by % of N3 cases) ---\n")
+print(footprint %>% filter(n_facilities_voronoi > 0))
+cat(sprintf("\nDistricts with >=1 fallback facility: %d / %d | Unvalidated_Locally: %d\n",
+            sum(footprint$n_facilities_voronoi > 0), nrow(footprint), sum(footprint$Unvalidated_Locally)))
+cat(sprintf("National %% of N3 cases resting on Voronoi-estimated population: %.2f%%\n",
+            100 * sum(footprint$Cases_N3_From_Voronoi) / sum(footprint$Total_Cases_N3)))
+
+write_xlsx(footprint,
+           file.path(DIRS$qc_tables, "Table_Voronoi_Fallback_Footprint_By_District.xlsx"))
+cat("OK Table_Voronoi_Fallback_Footprint_By_District.xlsx\n")
+
+# -- Summary version: districts exposed to the fallback, two percentage columns
+# (the raw counts are in the full export above).
+footprint_paper <- footprint %>%
+  filter(n_facilities_voronoi > 0) %>%
+  arrange(desc(Pct_Cases_From_Voronoi)) %>%
+  transmute(
+    Province                          = stringr::str_to_title(Provincia),
+    District                          = stringr::str_to_title(Distrito),
+    `% Facilities using Voronoi`      = paste0(sprintf("%.1f", Pct_Facilities_Voronoi), "%"),
+    `% N3 cases from Voronoi`         = paste0(sprintf("%.1f", Pct_Cases_From_Voronoi), "%")
+  )
+
+pct_nacional_voronoi <- 100 * sum(footprint$Cases_N3_From_Voronoi) /
+                              sum(footprint$Total_Cases_N3)
+
+cat(sprintf("\nNational %% of N3 cases resting on Voronoi-estimated population: %.2f%%\n",
+            pct_nacional_voronoi))
+cat("Districts exposed:", nrow(footprint_paper), "| none unvalidated locally:",
+    all(!footprint$Unvalidated_Locally), "\n")
+print(as.data.frame(footprint_paper))
+
+write_xlsx(footprint_paper,
+           file.path(DIRS$qc_tables, "Table_Paper_Voronoi_Footprint.xlsx"))
+cat("OK Table_Paper_Voronoi_Footprint.xlsx\n")
+```
+
+---
+
+## Done
+
+```{r done}
+cat("\n--- Step 03c complete ---\n")
+cat("Robustness tables written to:\n")
+cat("  ", DIRS$imp_tables, "\n")
+cat("  ", DIRS$qc_tables, " (Voronoi footprint)\n")
+cat("Pipeline estimates unchanged: this script writes no N3 object.\n")
+```

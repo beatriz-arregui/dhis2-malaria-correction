@@ -1,0 +1,642 @@
+---
+title: "Malaria Incidence Pipeline — Step 02: QC & Validation"
+subtitle: "02_qc_validation.Rmd"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+## Overview
+
+Quality control and validation of N1 and N2, for the numbers the manuscript
+quotes.
+
+**Run after `01_incidence_pipeline.Rmd`.** Everything it needs is read from
+disk (`intermediates/df_processed.rds` and the tables written by 00 and 01),
+so it can be knitted on its own in a fresh R session.
+
+This script computes and saves QC tables only; it draws no figures. The
+figures built from these tables are drawn by 04.
+
+**Outputs** go to `<ruta_salida>/02_qc/tables/`:
+
+| Section | Table | Used in |
+|---|---|---|
+| A | `Table_Retention_By_Province.xlsx` | Results (Data completeness): facilities retained |
+| B | `Table_Gap_Diagnostics_By_AgeGroup.xlsx` | Results (Classification of facility-month observations): facility-months and edge months |
+| C | `Table_Missingness_Trends_By_Province.xlsx` | Supplementary Fig. 2 (drawn by 04) |
+| D | `Table_Paper_CV_N2_ByGapLength.xlsx` | Table 1, N2 rows (assembled by 04) |
+| D | `Table_N2_CV_Bootstrap_CI.xlsx` | Table 1, N2 rows: 95% intervals (facility bootstrap stratified by province) |
+| D | `Table_CV_FullPipeline_By_Province.xlsx`, `Table_CV_FullPipeline_By_Season.xlsx` | Results (Validation and anomaly screening): N2 accuracy across provinces and seasons (copied by 04) |
+| E | `Table_Voronoi_Metrics.xlsx` | Results (Data completeness): Voronoi against the official register figures, projected years excluded (copied by 04) |
+| F | (printed) | Results (Data completeness): facilities without an official denominator |
+
+The sensitivity of the zero test is computed in 04, on the full series as in
+01.
+
+---
+
+## Libraries
+
+```{r config}
+# functions.R must sit in the same folder as this script. If "cannot open file
+# 'functions.R'" appears, set the working directory to this folder: in RStudio,
+# Session > Set Working Directory > To Source File Location.
+source("functions.R")
+
+library(readxl)
+library(writexl)
+
+# =============================================================================
+# CONFIGURATION -- EDIT THE PATH BELOW BEFORE RUNNING THIS SCRIPT.
+# =============================================================================
+# Output folder of the whole pipeline: the same ruta_salida used in 00 and 01.
+ruta_salida <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/Bases_definitivas"
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+DIRS <- make_output_dirs(ruta_salida)
+```
+
+---
+
+## Inputs
+
+```{r load-inputs}
+# The facility-month panel after N1 and N2, with every flag (written by 01).
+# It carries the same rows as the cleaned table `df` of 01 and all of its
+# columns, so it serves every section below.
+df_processed <- leer_salida(file.path(DIRS$intermediates, "df_processed.rds"),
+                            "every section of this script")
+df_cases_us  <- construir_casos_us(df_processed)
+
+df_final_actualizada <- leer_salida(file.path(ruta_salida, "df_final_actualizada.xlsx"),
+                                    "Section A (facility retention)")
+
+cat("Inputs loaded:", nrow(df_processed), "facility-months\n")
+```
+
+---
+
+## A — Facility counts and retention table
+
+```{r retention-table}
+before_count <- df_final_actualizada %>% distinct(US, Distrito, Provincia) %>% nrow()
+after_count  <- df_processed %>% distinct(US, Distrito, Provincia) %>% nrow()
+
+cat("--- Facility retention ---\n")
+cat("Before zero-removal:", before_count, "\n")
+cat("After zero-removal: ", after_count,  "\n")
+cat("Removed:            ", before_count - after_count, "\n\n")
+
+tabla_base <- df_final_actualizada %>%
+  distinct(Provincia, Distrito, US) %>%
+  group_by(Provincia) %>%
+  summarise(Initial_HFs = n(), .groups = "drop") %>%
+  left_join(
+    df_processed %>% distinct(Provincia, Distrito, US) %>%
+      group_by(Provincia) %>% summarise(Retained_HFs = n(), .groups = "drop"),
+    by = "Provincia"
+  ) %>%
+  mutate(Retention_Rate = (Retained_HFs / Initial_HFs) * 100) %>%
+  provincia_a_ingles(factorise = FALSE) %>%
+  mutate(
+    Region = case_when(
+      Provincia %in% c("Cabo Delgado", "Niassa", "Nampula") ~ "North",
+      Provincia %in% c("Zambezia", "Tete", "Manica", "Sofala") ~ "Central",
+      TRUE ~ "South"
+    )
+  )
+
+fila_total <- tabla_base %>%
+  summarise(
+    Initial_HFs  = sum(Initial_HFs),
+    Retained_HFs = sum(Retained_HFs)
+  ) %>%
+  mutate(
+    Retention_Rate = (Retained_HFs / Initial_HFs) * 100,
+    Provincia = "National Total", Region = "Total"
+  )
+
+tabla_prov_completeness <- bind_rows(tabla_base, fila_total) %>%
+  mutate(Region = factor(Region, levels = c("North", "Central", "South", "Total"))) %>%
+  arrange(Region, Provincia)
+
+print(as.data.frame(tabla_prov_completeness))
+
+write_xlsx(tabla_prov_completeness,
+           file.path(DIRS$qc_tables, "Table_Retention_By_Province.xlsx"))
+cat("OK 02_qc/tables/Table_Retention_By_Province.xlsx\n")
+```
+
+---
+
+## B — Facility-month classification
+
+```{r gap-diagnostics}
+cat("--- Facility-month classification ---\n")
+
+# Restricted to the study period (January 2017 to December MAX_ANO), the same
+# scale as the counts and totals reported in the manuscript.
+df_processed_study <- df_processed %>%
+  filter(as.numeric(as.character(Ano)) <= MAX_ANO)
+
+qc_us <- df_processed_study %>%
+  summarise(
+    total_rows        = n(),
+    inactive_m        = sum(inactive_structural_m, na.rm = TRUE),
+    inactive_M        = sum(inactive_structural_M, na.rm = TRUE),
+    fuera_operacion_m = sum(fuera_operacion_m,     na.rm = TRUE),
+    fuera_operacion_M = sum(fuera_operacion_M,     na.rm = TRUE),
+    fixed_m           = sum(Fixed_m,               na.rm = TRUE),
+    fixed_M           = sum(Fixed_M,               na.rm = TRUE),
+    pct_inactive_m    = inactive_m  / total_rows,
+    pct_inactive_M    = inactive_M  / total_rows
+  )
+print(qc_us)
+
+
+write_xlsx(as.data.frame(qc_us),
+           file.path(DIRS$qc_tables, "Table_Gap_Diagnostics_By_AgeGroup.xlsx"))
+cat("OK 02_qc/tables/Table_Gap_Diagnostics_By_AgeGroup.xlsx\n")
+
+```
+
+
+---
+
+## C — Provincial missingness trends
+
+```{r missingness-trends}
+# Share of operating facility-months (edge months excluded) that were
+# interpolated (Fixed, N1 to N2) or sat in a structural gap, per province and
+# year (Supplementary Fig. 2).
+tendencias_calidad <- function(df, niveles) {
+  df %>%
+    mutate(Ano = as.numeric(Ano),
+           across(any_of(niveles), ~ str_to_title(str_trim(.x)))) %>%
+    filter(!(fuera_operacion_m & fuera_operacion_M),
+           Ano <= MAX_ANO) %>%
+    group_by(across(all_of(c(niveles, "Ano")))) %>%
+    summarise(
+      Total_Meses  = n(),
+      Imputaciones = sum(Fixed_m | Fixed_M, na.rm = TRUE),
+      Gaps         = sum(inactive_structural_m | inactive_structural_M, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      Pct_Imputations = (Imputaciones / Total_Meses) * 100,
+      Pct_Gaps        = (Gaps / Total_Meses) * 100
+    ) %>%
+    pivot_longer(c(Pct_Imputations, Pct_Gaps),
+                 names_to = "Metric", values_to = "Percentage") %>%
+    mutate(Metric = if_else(Metric == "Pct_Imputations",
+                            "Short zeros interpolated (N2)",
+                            "Structural gaps (4+ months, before N3)"))
+}
+
+df_trends_prov <- tendencias_calidad(df_processed, "Provincia")
+write_xlsx(df_trends_prov,
+           file.path(DIRS$qc_tables, "Table_Missingness_Trends_By_Province.xlsx"))
+cat("OK 02_qc/tables/Table_Missingness_Trends_By_Province.xlsx\n")
+```
+
+---
+
+
+## D — Cross-validation of the short-gap interpolation (N2)
+
+```{r cross-validation}
+# -- D1: Identify eligible facilities -----------------------------------------
+# Completeness is measured over each facility's operational lifespan, within
+# the study period. Two things make that different from counting panel rows:
+# the panel is rectangular, so every facility spans the full period and a
+# row-count denominator would rate a facility that opened mid-period on months
+# it did not exist; and the DHIS2 extract runs past MAX_ANO, so the trailing
+# incomplete months would be charged against every facility alike.
+vida_operativa <- df_processed %>%
+  filter(as.numeric(as.character(Ano)) <= MAX_ANO,
+         !(fuera_operacion_m & fuera_operacion_M)) %>%
+  group_by(US, Distrito, Provincia) %>%
+  summarise(first_month   = min(Fecha, na.rm = TRUE),
+            last_month    = max(Fecha, na.rm = TRUE),
+            active_months = n(),
+            .groups = "drop")
+
+us_vida_cv <- df_cases_us %>%
+  mutate(Ano = as.numeric(Ano)) %>%
+  filter(Ano <= MAX_ANO) %>%
+  group_by(US, Distrito, Provincia) %>%
+  summarise(months_with_data = sum(!is.na(N2) & N2 >= 0), .groups = "drop") %>%
+  inner_join(vida_operativa, by = c("US", "Distrito", "Provincia")) %>%
+  mutate(pct_completeness = 100 * months_with_data / pmax(active_months, 1)) %>%
+  filter(pct_completeness > 95, active_months >= 12)
+
+cat("Facilities eligible for CV (>95% complete over operational lifespan,",
+    ">=12 active months):", nrow(us_vida_cv), "\n")
+
+# -- 30% stratified sample by province ----------------------------------------
+set.seed(42)
+hfs_val <- us_vida_cv %>%
+  group_by(Provincia) %>%
+  slice_sample(prop = 0.30, replace = FALSE) %>%
+  ungroup()
+
+cat("Facilities selected (30% stratified by province):", nrow(hfs_val), "\n")
+
+# -- D2: reference series of the sampled facilities ---------------------------
+df_ref <- df_cases_us %>%
+  # Join on the full facility key: facility names are not unique across
+  # districts, so matching on name alone would pull in distinct facilities
+  # that were never sampled.
+  dplyr::semi_join(hfs_val, by = c("US", "Distrito", "Provincia")) %>%
+  # Gap flags and the N2 interpolation flag, needed to place simulated gaps
+  # only over observed, unmodified months (D3).
+  dplyr::left_join(
+    df_processed %>%
+      dplyr::select(US, Distrito, Provincia, Fecha, Fixed_m, Fixed_M,
+                    inactive_structural_m, inactive_structural_M,
+                    fuera_operacion_m, fuera_operacion_M),
+    by = c("US", "Distrito", "Provincia", "Fecha")) %>%
+  arrange(US, Fecha)
+
+cat("OK df_ref built --", nrow(df_ref), "rows,",
+    n_distinct(df_ref$US), "facilities\n")
+
+# -- D3: Full pipeline validation, N1+N2 end-to-end ---------------------------
+pipeline_sim_full <- function(df_us_raw, gap_len = 1) {
+  n <- nrow(df_us_raw)
+  if (n < gap_len + 4) return(NULL)
+  cf <- function(x) dplyr::coalesce(x, FALSE)
+
+  # The simulated gap is placed only over months whose reported value was used
+  # unmodified, in both age groups: in operation, not a structural gap, and not
+  # a short zero that N2 interpolated. There N1 = N2 = the reported value, so
+  # the withheld truth is an observation rather than an earlier estimate (an
+  # interpolated N2 value, or an N1 zero the zero test rejected).
+  fiable <- !cf(df_us_raw$Fixed_m) & !cf(df_us_raw$Fixed_M) &
+            !cf(df_us_raw$inactive_structural_m) & !cf(df_us_raw$inactive_structural_M) &
+            !cf(df_us_raw$fuera_operacion_m) & !cf(df_us_raw$fuera_operacion_M) &
+            !is.na(df_us_raw$N1m) & !is.na(df_us_raw$N1M)
+  starts <- 2:(n - gap_len)
+  starts <- starts[vapply(starts, function(s) all(fiable[s:(s + gap_len - 1)]),
+                          logical(1))]
+  if (length(starts) == 0) return(NULL)
+  gap_start <- starts[sample.int(length(starts), 1)]
+  gap_idx   <- gap_start:(gap_start + gap_len - 1)
+
+  N2_real <- df_us_raw$N1m[gap_idx] + df_us_raw$N1M[gap_idx]
+
+  # Reconstruction exactly as Step 01 does it, per age group: months that are
+  # not in operation, structural gaps and implausible zeros are NA, the
+  # simulated gap is masked, and the rest is linearly interpolated.
+  interp_edad <- function(N1, fixed, inact, fuera) {
+    x <- N1
+    x[cf(fixed) | cf(inact) | cf(fuera)] <- NA_real_
+    x[gap_idx] <- NA_real_
+    zoo::na.approx(x, na.rm = FALSE, rule = 2)[gap_idx]
+  }
+  N2_est <- interp_edad(df_us_raw$N1m, df_us_raw$Fixed_m,
+                        df_us_raw$inactive_structural_m, df_us_raw$fuera_operacion_m) +
+            interp_edad(df_us_raw$N1M, df_us_raw$Fixed_M,
+                        df_us_raw$inactive_structural_M, df_us_raw$fuera_operacion_M)
+
+  data.frame(
+    US              = df_us_raw$US[gap_idx],
+    Distrito        = df_us_raw$Distrito[gap_idx],
+    Provincia       = df_us_raw$Provincia[gap_idx],
+    Fecha           = df_us_raw$Fecha[gap_idx],
+    gap_length      = gap_len,
+    N2_real         = N2_real,
+    N2_pipeline_est = N2_est
+  )
+}
+
+set.seed(42)
+resultados_pipeline <- list()
+
+# Iterate over the ROWS of hfs_val, which carry the full facility identity,
+# rather than over facility names: two facilities in different districts can
+# share a name, and filtering by name alone would merge them into a single
+# time series with every month duplicated before na.approx interpolates it.
+for (i in seq_len(nrow(hfs_val))) {
+  us_i    <- hfs_val$US[i]
+  dist_i  <- hfs_val$Distrito[i]
+  prov_i  <- hfs_val$Provincia[i]
+
+  df_us <- df_ref %>%
+    filter(US == us_i, Distrito == dist_i, Provincia == prov_i)
+
+  if (nrow(df_us) < 6) next
+  for (gl in 1:3) {
+    res <- tryCatch(
+      pipeline_sim_full(df_us, gap_len = gl),
+      error = function(e) NULL
+    )
+    # The key includes district and province so that two facilities sharing a
+    # name do not overwrite each other in the results list.
+    if (!is.null(res))
+      resultados_pipeline[[paste(prov_i, dist_i, us_i, gl, sep = "||")]] <- res
+  }
+}
+
+df_val_pipeline <- bind_rows(resultados_pipeline) %>%
+  filter(!is.na(N2_real), !is.na(N2_pipeline_est)) %>%
+  mutate(
+    Error_abs    = abs(N2_real - N2_pipeline_est),
+    Error_rel    = (N2_pipeline_est - N2_real) / (N2_real + 1),
+    Within_10pct = abs(Error_rel) <= 0.10,
+    Within_25pct = abs(Error_rel) <= 0.25
+  )
+
+cv_pipeline_gap <- df_val_pipeline %>%
+  group_by(gap_length) %>%
+  summarise(
+    N_obs        = n(),
+    Mean_N2_true = round(mean(N2_real, na.rm = TRUE), 1),
+    Spearman     = round(cor(N2_real, N2_pipeline_est,
+                             method = "spearman",
+                             use    = "complete.obs"), 3),
+    MAE          = round(mean(Error_abs, na.rm = TRUE), 1),
+    MAE_pct_mean = round(mean(Error_abs, na.rm = TRUE) /
+                         mean(N2_real + 1, na.rm = TRUE) * 100, 1),
+    RMSE         = round(sqrt(mean((N2_real - N2_pipeline_est)^2,
+                                   na.rm = TRUE)), 1),
+    Bias_pct     = round(((sum(N2_pipeline_est) - sum(N2_real)) /
+                           sum(N2_real)) * 100, 2),
+    Within_10pct = round(mean(Within_10pct, na.rm = TRUE) * 100, 1),
+    Within_25pct = round(mean(Within_25pct, na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  )
+
+cv_pipeline_global <- df_val_pipeline %>%
+  summarise(
+    N_obs        = n(),
+    Mean_N2_true = round(mean(N2_real, na.rm = TRUE), 1),
+    Spearman     = round(cor(N2_real, N2_pipeline_est,
+                             method = "spearman",
+                             use    = "complete.obs"), 3),
+    MAE          = round(mean(Error_abs, na.rm = TRUE), 1),
+    MAE_pct_mean = round(mean(Error_abs, na.rm = TRUE) /
+                         mean(N2_real + 1, na.rm = TRUE) * 100, 1),
+    # RMSE is reported for the Global row as well as the per-gap-length rows.
+    RMSE         = round(sqrt(mean((N2_real - N2_pipeline_est)^2,
+                                   na.rm = TRUE)), 1),
+    Bias_pct     = round(((sum(N2_pipeline_est) - sum(N2_real)) /
+                           sum(N2_real)) * 100, 2),
+    Within_10pct = round(mean(Within_10pct, na.rm = TRUE) * 100, 1),
+    Within_25pct = round(mean(Within_25pct, na.rm = TRUE) * 100, 1)
+  )
+
+# -- 95% intervals: facility bootstrap stratified by province ------------------
+# The same resampling as the N3 rows of Table 1 (boot_cluster_ci() in
+# functions.R): whole facilities are redrawn, within each province, because
+# the sample was drawn as a share of each province and the months of one
+# simulated gap belong to the same facility. One bootstrap per gap length and
+# one for all lengths together (Global row). The random-number stream is left
+# as it was, so the steps below are unaffected.
+ci_n2 <- dplyr::bind_rows(
+  lapply(sort(unique(df_val_pipeline$gap_length)), function(g) {
+    d_g <- df_val_pipeline[df_val_pipeline$gap_length == g, ]
+    boot_cluster_ci(d_g, truth = "N2_real", pred = "N2_pipeline_est") %>%
+      dplyr::mutate(`Gap (months)` = as.character(g),
+                    n_obs = nrow(d_g),
+                    n_facilities = dplyr::n_distinct(
+                      paste(d_g$Provincia, d_g$Distrito, d_g$US, sep = "||")),
+                    .before = 1)
+  }),
+  boot_cluster_ci(df_val_pipeline, truth = "N2_real", pred = "N2_pipeline_est") %>%
+    dplyr::mutate(`Gap (months)` = "Global",
+                  n_obs = nrow(df_val_pipeline),
+                  n_facilities = dplyr::n_distinct(
+                    paste(df_val_pipeline$Provincia, df_val_pipeline$Distrito,
+                          df_val_pipeline$US, sep = "||")),
+                  .before = 1)
+)
+cat("\n--- Facility-bootstrap 95% CIs for the N2 CV metrics (2,000 replicates,",
+    "stratified by province) ---\n")
+print(as.data.frame(ci_n2))
+write_xlsx(ci_n2, file.path(DIRS$qc_tables, "Table_N2_CV_Bootstrap_CI.xlsx"))
+cat("OK Table_N2_CV_Bootstrap_CI.xlsx\n")
+
+ci_n2_wide <- ci_n2 %>%
+  dplyr::select(`Gap (months)`, metric, lo, hi) %>%
+  tidyr::pivot_wider(names_from = metric, values_from = c(lo, hi))
+
+cv_pipeline_prov <- df_val_pipeline %>%
+  group_by(Provincia, gap_length) %>%
+  summarise(
+    N_obs        = n(),
+    Mean_N2_true = round(mean(N2_real, na.rm = TRUE), 1),
+    Spearman     = round(cor(N2_real, N2_pipeline_est,
+                             method = "spearman",
+                             use    = "complete.obs"), 3),
+    MAE          = round(mean(Error_abs, na.rm = TRUE), 1),
+    MAE_pct_mean = round(mean(Error_abs, na.rm = TRUE) /
+                         mean(N2_real + 1, na.rm = TRUE) * 100, 1),
+    Bias_pct     = round(((sum(N2_pipeline_est) - sum(N2_real)) /
+                           sum(N2_real)) * 100, 2),
+    .groups = "drop"
+  ) %>%
+  arrange(gap_length, desc(Spearman))
+
+cat("\n--- Full pipeline validation (N1+N2) ---\n")
+cat("Gap length breakdown:\n")
+print(cv_pipeline_gap)
+cat("\nGlobal metrics:\n")
+print(cv_pipeline_global)
+
+write_xlsx(cv_pipeline_prov,
+           file.path(DIRS$qc_tables, "Table_CV_FullPipeline_By_Province.xlsx"))
+cat("OK Table_CV_FullPipeline_By_Province.xlsx\n")
+
+# -- Manuscript Table 1, N2 rows, exactly as printed in the paper ------------
+# Assembled here so the published table is a direct copy of a code output:
+# same columns, same order, same rounding, Global row appended at the bottom.
+tabla1_n2 <- dplyr::bind_rows(
+  cv_pipeline_gap %>%
+    dplyr::transmute(
+      `Gap (months)`   = as.character(gap_length),
+      `N obs`          = N_obs,
+      `Mean N2 true`   = Mean_N2_true,
+      `Spearman rho`   = Spearman,
+      MAE              = MAE,
+      `MAE (% mean)`   = paste0(MAE_pct_mean, "%"),
+      RMSE             = RMSE,
+      `Bias (%)`       = Bias_pct,
+      `Within 10%`     = paste0(Within_10pct, "%"),
+      `Within 25%`     = paste0(Within_25pct, "%")
+    ),
+  cv_pipeline_global %>%
+    dplyr::transmute(
+      `Gap (months)`   = "Global",
+      `N obs`          = N_obs,
+      `Mean N2 true`   = Mean_N2_true,
+      `Spearman rho`   = Spearman,
+      MAE              = MAE,
+      `MAE (% mean)`   = paste0(MAE_pct_mean, "%"),
+      RMSE             = RMSE,
+      `Bias (%)`       = Bias_pct,
+      `Within 10%`     = paste0(Within_10pct, "%"),
+      `Within 25%`     = paste0(Within_25pct, "%")
+    )
+)
+
+# Intervals in the same layout as the N3 rows (03b). The bias has two
+# decimals.
+tabla1_n2 <- tabla1_n2 %>%
+  dplyr::left_join(ci_n2_wide, by = "Gap (months)") %>%
+  dplyr::mutate(
+    `Spearman rho (95% CI)` = sprintf("%.3f (%.3f-%.3f)", `Spearman rho`, lo_rho, hi_rho),
+    `Bias % (95% CI)`       = sprintf("%+.2f (%+.2f to %+.2f)", `Bias (%)`, lo_bias, hi_bias)
+  ) %>%
+  dplyr::select(-dplyr::starts_with("lo_"), -dplyr::starts_with("hi_"))
+
+cat("\n--- Manuscript Table 1, N2 rows (paste straight into the paper) ---\n")
+print(as.data.frame(tabla1_n2))
+write_xlsx(tabla1_n2, file.path(DIRS$qc_tables, "Table_Paper_CV_N2_ByGapLength.xlsx"))
+cat("OK Table_Paper_CV_N2_ByGapLength.xlsx\n")
+
+cat("\n=== Cross-validation complete ===\n")
+cat("Eligible facilities    :", nrow(us_vida_cv), "\n")
+cat("Validated (30% sample) :", nrow(hfs_val), "\n")
+cat("Global Spearman rho    :", cv_pipeline_global$Spearman, "\n")
+cat("Global MAE             :", cv_pipeline_global$MAE, "cases/month\n")
+cat("Global MAE (% of mean) :", cv_pipeline_global$MAE_pct_mean, "%\n")
+cat("Global bias            :", cv_pipeline_global$Bias_pct, "%\n")
+```
+
+### D4 — Cross-validation error by season (Results (Validation and anomaly screening); copied by 04)
+
+```{r cv-by-season}
+## The N2 cross-validation error, rainy season against dry season.
+
+season_of_month <- function(month) {
+  dplyr::case_when(
+    month %in% c(11, 12, 1, 2, 3, 4) ~ "Rainy (Nov-Apr)",
+    month %in% c(5, 6, 7, 8, 9, 10)  ~ "Dry (May-Oct)"
+  )
+}
+
+df_val_pipeline_season <- df_val_pipeline %>%
+  mutate(month_num = lubridate::month(Fecha),
+         season     = season_of_month(month_num))
+
+cat("--- N obs by season ---\n")
+print(table(df_val_pipeline_season$season))
+
+cv_pipeline_season <- df_val_pipeline_season %>%
+  group_by(season) %>%
+  summarise(
+    N_obs        = n(),
+    Mean_N2_true = round(mean(N2_real, na.rm = TRUE), 1),
+    Spearman     = round(cor(N2_real, N2_pipeline_est,
+                             method = "spearman", use = "complete.obs"), 3),
+    MAE          = round(mean(Error_abs, na.rm = TRUE), 1),
+    MAE_pct_mean = round(mean(Error_abs, na.rm = TRUE) /
+                         mean(N2_real + 1, na.rm = TRUE) * 100, 1),
+    RMSE         = round(sqrt(mean((N2_real - N2_pipeline_est)^2, na.rm = TRUE)), 1),
+    Bias_pct     = round(((sum(N2_pipeline_est) - sum(N2_real)) /
+                           sum(N2_real)) * 100, 2),
+    Within_10pct = round(mean(Within_10pct, na.rm = TRUE) * 100, 1),
+    Within_25pct = round(mean(Within_25pct, na.rm = TRUE) * 100, 1),
+    .groups = "drop"
+  )
+
+cat("\n--- N2 cross-validation performance by season ---\n")
+print(cv_pipeline_season)
+
+write_xlsx(cv_pipeline_season,
+           file.path(DIRS$qc_tables, "Table_CV_FullPipeline_By_Season.xlsx"))
+cat("OK Table_CV_FullPipeline_By_Season.xlsx\n")
+```
+
+
+---
+
+## E — Voronoi population validation
+
+```{r voronoi-validation}
+# Voronoi and official population for every facility-year (written by 01).
+voronoi_full <- leer_voronoi(DIRS)
+
+# Register figures only (written by 00). The facility denominators also hold
+# years projected with the district's INE growth (all of 2025 and the years a
+# facility lacks); those are not measurements, so the validation leaves them
+# out. The provincial calibration of 00b does use them, because they are the
+# denominators of the other facilities and 2025 has no register figure.
+pop_registro <- leer_salida(file.path(ruta_salida, "df_poblaciones_us_reales.xlsx"),
+                            "the Voronoi validation (register figures only)") %>%
+  dplyr::transmute(US, Distrito, Provincia, Ano = as.integer(Data_Year)) %>%
+  dplyr::distinct()
+
+# Study period only: the incomplete year 2026 has a bias of its own that would
+# cancel that of other years in the aggregate.
+df_metrics_input <- voronoi_full %>%
+  dplyr::semi_join(pop_registro, by = c("US", "Distrito", "Provincia", "Ano")) %>%
+  filter(tiene_gps == TRUE,
+         Ano <= MAX_ANO,
+         !is.na(Population) & Population > 0,
+         !is.na(population_voronoi) & population_voronoi > 0) %>%
+  mutate(error_rel = abs(population_voronoi - Population) / Population * 100)
+cat("Facility-years with a register figure and a Voronoi estimate:", nrow(df_metrics_input), "\n")
+
+metrics_voronoi_final <- bind_rows(
+  df_metrics_input %>%
+    group_by(Provincia) %>%
+    summarise(
+      n_HFs            = n(),
+      Rho              = round(cor(population_voronoi, Population, method = "spearman"), 3),
+      R2               = round(cor(population_voronoi, Population, method = "pearson")^2, 3),
+      Bias_Global_Pct  = round((sum(population_voronoi) - sum(Population)) / sum(Population) * 100, 1),
+      Median_Error_Pct = round(median(error_rel), 1),
+      .groups = "drop"
+    ),
+  df_metrics_input %>%
+    summarise(
+      Provincia        = "TOTAL MOZAMBIQUE",
+      n_HFs            = n(),
+      Rho              = round(cor(population_voronoi, Population, method = "spearman"), 3),
+      R2               = round(cor(population_voronoi, Population, method = "pearson")^2, 3),
+      Bias_Global_Pct  = round((sum(population_voronoi) - sum(Population)) / sum(Population) * 100, 1),
+      Median_Error_Pct = round(median(error_rel), 1)
+    )
+) %>% arrange(desc(Rho))
+
+cat("\n--- Voronoi validation metrics ---\n")
+print(metrics_voronoi_final)
+write_xlsx(metrics_voronoi_final,
+           file.path(DIRS$qc_tables, "Table_Voronoi_Metrics.xlsx"))
+cat("OK 02_qc/tables/Table_Voronoi_Metrics.xlsx\n")
+```
+
+---
+
+## F — Facility denominator status (source of the counts in Results (Data completeness))
+
+```{r denominator-status}
+facilities_sin_oficial <- voronoi_full %>%
+  group_by(US, Distrito, Provincia) %>%
+  summarise(
+    has_official = any(Population > 0, na.rm = TRUE),
+    has_gps      = any(!is.na(Latitude) & !is.na(Longitude)),
+    .groups = "drop"
+  ) %>%
+  filter(!has_official)
+
+cat("Facilities without an official denominator:", nrow(facilities_sin_oficial), "\n")
+cat("  - with valid GPS (Voronoi possible):", sum(facilities_sin_oficial$has_gps), "\n")
+cat("  - without GPS (Missing):", sum(!facilities_sin_oficial$has_gps), "\n")
+
+cat("\n--- QC & validation complete ---\n")
+cat("Tables:", DIRS$qc_tables, "\n")
+```

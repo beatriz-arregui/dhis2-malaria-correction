@@ -1,0 +1,792 @@
+---
+title: "Malaria Incidence Pipeline — Step 03: Structural Gap Imputation"
+subtitle: "03_structural_gap_imputation.Rmd"
+author: "Beatriz Arregui-Gallego"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+## Overview
+
+Imputes **internal** structural gaps (runs of ≥ 4 consecutive zero-reporting
+months that do NOT touch the start or end of the facility series) using a
+two-stage approach:
+
+1. **Level** of the gap year = the facility's level in a nearby reference year
+   × the district ratio (change between the two years in the other facilities
+   of the district that reported in both years). Without a usable district
+   ratio the gap year is left empty: there is no estimate from the facility's
+   own history alone. The level of a partly observed reference year is
+   weighted with the district's seasonal pattern of that same year, or with
+   the district's typical profile when that pattern is not available.
+2. **Seasonal shape** = the district's seasonal pattern in the gap year itself,
+   built only from the district's facilities active in all twelve months of
+   that year and required to rest on at least three of them.
+
+### Gap taxonomy
+
+| Gap type | Flag | Action |
+|---|---|---|
+| Edge zeros at series start/end | `fuera_operacion` | **Never imputed** — facility not yet open or already closed. |
+| Internal zeros ≥ 4 months | `inactive_structural` | **Imputed** when the facility has ≥ `MIN_VALID_MONTHS_FOR_PROFILE` (24) valid months and the district has ≥ 3 reporting facilities in the years compared and ≥ 3 facilities active in all twelve months of the gap year. Level from the facility's own history × the district ratio; seasonal shape from the district in the gap year. |
+| Internal zeros ≥ 4 months, insufficient history | `inactive_structural` | Left as `NA`. |
+| Internal zeros ≥ 4 months in a month when no operating facility of the district reported | `district_silent` | Left as `NA` (`LEAVE_DISTRICT_SILENCE_UNFILLED`): the silence of a whole district network usually means its population was displaced. The whole gap containing it is left unfilled (`SILENCE_EMPTIES_WHOLE_GAP`). |
+| Short zeros < 4 months | — | Handled by the negative binomial plausibility test in Step 01 (N2). |
+
+**Input series.** Every quantity the imputation learns from — the facility's
+yearly levels, the district's seasonal patterns, the district annual means and
+the comparator counts — is computed on the **N2** series of active
+months (not an edge period, not a structural gap). N2 is N1 with Step 01's
+implausible short zeros already interpolated, so a zero the pipeline has
+classified as administrative missingness never enters a profile, a level or a
+district ratio as a real zero. District comparators are built separately for
+each age stratum from that stratum's own gap flags, matching the age-specific
+gap detection.
+
+### Where the code is
+
+The algorithm (Sections B and C below) lives in **`functions.R`, Section 10**,
+so that this script and `03c_robustness_checks.Rmd` run exactly the same code.
+This document explains each function; Section D runs them.
+
+### Inputs and outputs
+
+Reads from disk, so it can be knitted on its own: `intermediates/df_processed.rds`
+and `intermediates/poblacion_us_anual.rds` (written by 01),
+`df_poblaciones_district_clean.xlsx` (00), and
+`01_pipeline/df_incidencia_anual_distrito_2017-2025.xlsx` (01).
+
+| Written to | Contents |
+|---|---|
+| `intermediates/df_n3.rds` | Full facility-month panel after N3, every flag (read by 03b and 04) |
+| `intermediates/cv_results.rds` | Cross-validation results, with the evaluation sample as an attribute |
+| `03_imputation/tables/df_incidencia_n3_*.xlsx` | N3 incidence, facility / district / province, monthly and annual. Cleaned (`Raw_*`) and N3 cases, total and by age group (`_u5`, `_5plus`); incidence total only |
+| `03_imputation/tables/df_delta_n3_anual_distrito.xlsx` | Cases added by N3, by district and year (Fig. 4b) |
+| `03_imputation/tables/QC_Gap_Imputation_By_Province.xlsx` | Coverage by province with a national row (Supplementary Table 1) |
+| `03_imputation/tables/Table_N3_NotReconstructed_Reasons.xlsx` | Gap-months left unfilled and why, by year and province (Results, Classification of facility-month observations) |
+| `03_imputation/tables/Table_N3_CV_ByPlacement.xlsx` | Cross-validation metrics across the placements of the simulated gaps (Table 1 footnote) |
+| `03_imputation/tables/Table_N3_DistrictSilence.xlsx` | Months of whole-district silence, by district and year |
+
+### Imputation columns added to `df_n3`
+
+| Column | Contents |
+|---|---|
+| `N3m/M`, `gap_imputed_m/M` | The N3 value and whether the month was reconstructed. |
+| `gap_ratio_m/M` | The district ratio R used for the month. |
+| `gap_fail_m/M` | Why a candidate gap-month was left as `NA`. |
+
+
+---
+
+## A — Setup
+
+```{r config}
+# functions.R must sit in the same folder as this script. If "cannot open file
+# 'functions.R'" appears, set the working directory to this folder: in RStudio,
+# Session > Set Working Directory > To Source File Location.
+source("functions.R")
+
+library(readxl)
+library(writexl)
+
+# =============================================================================
+# CONFIGURATION -- EDIT THE PATH BELOW BEFORE RUNNING THIS SCRIPT.
+# =============================================================================
+# Output folder of the whole pipeline: the same ruta_salida used in 00 and 01.
+ruta_salida <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/Bases_definitivas"
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+DIRS <- make_output_dirs(ruta_salida)
+```
+
+---
+
+## B — Parameters
+
+The parameters, the fixed design of the method (A-D) and the six
+methodological switches are set in `functions.R`, Section 10.B, with a
+comment on each. They are
+methodological choices, not settings for a routine run: the published
+estimates use the values shown below, and they are changed only to reproduce
+a sensitivity analysis. Rationale: README.md, "Methodological decisions".
+
+```{r parameters}
+parametros_n3 <- c("MIN_VALID_MONTHS_FOR_PROFILE", "MIN_CALENDAR_MONTHS_FOR_PROFILE",
+                   "MIN_VALID_MONTHS_FOR_DISTRICT_PROFILE",
+                   "MIN_MONTHS_FOR_LEVEL", "LEVEL_BORROW_YEARS", "MIN_COMPARATOR_FACILITIES",
+                   "CV_MIN_VALID_MONTHS", "CV_COMPLETENESS_OVER_LIFESPAN", "CV_N_PLACEMENTS",
+                   "APPLY_THIN_COMPARATOR_RULE", "SYMMETRIC_METHOD1",
+                   "SEASON_WEIGHTED_LEVEL", "APPLY_GAP_CONTIGUITY_RULE",
+                   "LEAVE_DISTRICT_SILENCE_UNFILLED", "SILENCE_EMPTIES_WHOLE_GAP")
+print(data.frame(parameter = parametros_n3,
+                 value = vapply(parametros_n3, function(x) format(get(x)), character(1)),
+                 row.names = NULL))
+```
+
+---
+
+## C — Algorithm
+
+Each subsection below describes one function of `functions.R`, Section 10.
+The shared cross-validation building blocks (Section 10.C7: gap simulation,
+leave-one-out imputation, naive baselines, accuracy metrics) are used by both
+the cross-validation in this script and the benchmarks in 03c.
+
+### C1 · `build_seasonal_profile`
+
+Builds the district's **typical** seasonal profile, a normalised monthly
+index, from the active months of the district's other facilities. It weights
+the facility's level in a reference year whose own district season cannot be
+computed, and is the base the season of the gap year is computed from.
+Monthly medians are used (robust to outlier years).
+
+Two independent requirements are checked, because they guard against different
+failures:
+
+* `min_months` — total valid observations. Protects against profiles whose
+  monthly medians rest on a single noisy observation.
+* `min_calendar_months` — how many of the 12 calendar months are actually
+  observed. Protects against profiles with no information at all for the month
+  being reconstructed. Twelve valid observations spread over only six calendar
+  months say nothing about September. At the production setting of 12 this
+  requires every calendar month to have been observed at least once, so no
+  seasonal index is ever extrapolated to a month nobody reported; without a
+  profile the gap is left as `NA` (`no_seasonal_profile`).
+
+The circular interpolation below is therefore inactive at the production
+setting (there are no unobserved months left to fill) and exists for lower
+thresholds and as a guard.
+
+The returned vector **always has length 12 and is indexed by calendar month**
+(position 1 = January … position 12 = December). Callers index it positionally
+(`profile[target_month]`, `seasonal_profile[m]`), so a shorter vector would
+silently shift the seasonal index to the wrong month; building it on a fixed
+`factor(m, levels = 1:12)` makes that impossible. The attribute
+`n_calendar_months` records how many months were observed, so the provenance of
+every profile is auditable downstream.
+
+*Code: `build_seasonal_profile()` in `functions.R`, Section 10.C1.*
+
+---
+
+### C2 · `estimate_level_ratio_scaled`
+
+Estimates the level of a gap year, L(T) = L(k) × R: the facility's own level
+in a reference year k, scaled by the change R between k and T in the other
+facilities of the district that reported at least `MIN_MONTHS_FOR_LEVEL`
+months in both years. This anchors the imputation to what happened in the
+district that year instead of just the facility's own past. If no reference
+year within ± `LEVEL_BORROW_YEARS` gives a usable R, the gap year is left
+empty (`thin_comparator` or `no_reference_year`).
+
+Three of the methodological switches act here (`SYMMETRIC_METHOD1`,
+`APPLY_THIN_COMPARATOR_RULE`, `SEASON_WEIGHTED_LEVEL`) — what each does and
+why is in Section B and in README.md's "Methodological decisions". The ratio
+is not capped.
+
+*Code: `estimate_level_ratio_scaled()` in `functions.R`, Section 10.C2.*
+
+---
+
+### C3 · `impute_one_group`
+
+Applies the two-stage imputation to one facility × age-group combination,
+learning from the facility's **N2** values in active months. In active months
+N2 equals N1 except where Step 01 classified a short zero as implausible and
+interpolated it; reading N1 would feed those zeros into the levels as if
+they were real counts. Each gap month is the level of its year times the
+district's seasonal pattern of that year; a year without that pattern is left
+empty (`no_district_season`). The level is estimated once per gap year, not
+per month.
+
+*Code: `impute_one_group()` in `functions.R`, Section 10.C3.*
+
+---
+
+### C3b · `build_district_comparators`
+
+Builds everything the imputation borrows from a facility's district, from the
+district's **other** facilities: the typical seasonal profile, the annual
+series (mean monthly count per active facility-month, and the number of
+active facilities), the monthly series behind the seasonal pattern of each
+year, and the facility-year totals behind the same-facilities ratio.
+Production (Section C4) and the cross-validation (Section C6) both call this
+function, so the two cannot drift apart.
+
+Each age stratum is built from **its own** gap flags and its own **N2** values.
+Gap detection is age-specific, so a month can be a structural gap for one
+stratum and active for the other; filtering both strata on the under-5 flags
+would let ≥5 gap-months into the ≥5 comparator and drop ≥5 active months
+wherever only the under-5 series had a gap. The comparator count
+(`n_us_m` / `n_us_M`) is likewise per stratum, so the thin-comparator rule
+counts only facilities that actually contribute data to that stratum's mean.
+
+*Code: `build_district_comparators()` in `functions.R`, Section 10.C3b.*
+
+---
+
+### C4 · `impute_structural_gaps`
+
+Orchestrates the imputation across all facilities. For each facility with a
+structural gap it builds the district comparators without that facility,
+then applies `impute_one_group` for each age stratum.
+
+*Code: `impute_structural_gaps()` in `functions.R`, Section 10.C4.*
+
+---
+
+### C5 · `summarise_gap_imputation`
+
+Produces the province-level coverage table. Called here and exported as
+`qc_gaps` / `coverage_with_total` for use by Step 03b (no recomputation
+needed there).
+
+*Code: `summarise_gap_imputation()` in `functions.R`, Section 10.C5.*
+
+---
+
+### C5b · `select_cv_facilities`
+
+The eligibility rule for every cross-validation of N3, in one place: Step 03's
+own CV and Step 03c's comparison with linear interpolation call this, so the
+two cannot drift apart. A facility qualifies on two counts:
+
+* **Completeness over its operational lifespan.** Months flagged
+  `fuera_operacion` are excluded from the denominator, so a facility that
+  opened mid-period is judged on the months it was actually open. The panel is
+  rectangular, so a denominator taken from the first to the last panel row
+  would instead measure completeness over the whole study period and rule out
+  every late-opening facility however well it has reported.
+* **Absolute history**, `min_valid` months, so that a simulated gap still
+  leaves enough series behind to reconstruct it from.
+
+*Code: `select_cv_facilities()` in `functions.R`, Section 10.C5b.*
+
+---
+
+### C6 · `cross_validate_gap_imputation`
+
+Leave-out cross-validation: simulates artificial gaps in high-completeness
+facilities (> `completeness_threshold` reporting rate **measured over the
+facility's operational lifespan**, ≥ `CV_MIN_VALID_MONTHS` valid months),
+imputes them, and evaluates against the withheld true values. Stratified 20%
+sample per province. Each sampled facility receives `CV_N_PLACEMENTS` (10)
+simulated gaps of each length, in different positions, and the metrics are
+computed over all of them: where a gap falls moves the metrics, and a single
+placement would report one draw of that variation as if it were the result.
+The spread across placements is written to `Table_N3_CV_ByPlacement.xlsx`.
+The confidence intervals of Table 1 are computed in 03b, by a cluster
+bootstrap over the facilities of this evaluation sample (each facility with
+all its placements).
+
+One property of this design makes the reported metrics optimistic relative
+to production:
+
+* Metrics are computed on simulated gaps that were successfully reconstructed
+  (`gap_imputed_m == TRUE`); gaps the algorithm declined to fill contribute to
+  the attrition diagnostic, not to the error metrics.
+
+Two further properties keep the validation aligned with production:
+
+* **The withheld truth is an observed value.** Simulated gaps are placed only
+  over months whose reported value was used unmodified (in operation, not a
+  structural gap, not a short zero interpolated at the N2 stage), so N1 = N2
+  there and the truth (`N2m_true`) is an observation, not an earlier estimate.
+* **District comparators come from the full panel.** For each validated
+  facility the comparators are rebuilt from every other facility in its
+  district (`df_processed`, that facility excluded), exactly as production
+  would see them, through the same `build_district_comparators()`. Building
+  them from the simulation frame instead would restrict them to the other
+  *sampled* facilities, a small fraction of the district, and the
+  thin-comparator rule would leave most gaps empty.
+
+Metrics are reported for the under-5 stratum, for ≥5 and for both age groups
+combined (the unit of Table 1).
+
+*Code: `cross_validate_gap_imputation()` in `functions.R`, Section 10.C6.*
+
+---
+
+### C8 · `apply_gap_contiguity_rule`
+
+Whole-gap rule (`APPLY_GAP_CONTIGUITY_RULE`; rationale and evidence in
+README.md, "Methodological decisions"). A **gap**
+is a contiguous run of months flagged `inactive_structural` and not
+`fuera_operacion`. It keeps its reconstruction only if it is **internal**
+(observed data exists before and after it) and **closes** (every month of it
+was reconstructed; months of whole-district silence count as not
+reconstructed, `SILENCE_EMPTIES_WHOLE_GAP`) — otherwise it is emptied
+completely: `N3` reverts to `N2`,
+`gap_imputed` becomes `FALSE`, method/ratio columns cleared. Runs as a
+post-process on the imputed panel, so it is independent of the imputation
+algorithm and can be switched off without touching it.
+
+*Code: `apply_gap_contiguity_rule()` in `functions.R`, Section 10.C8.*
+
+---
+
+## D — Run pipeline
+
+```{r load-inputs}
+df_processed <- leer_salida(file.path(DIRS$intermediates, "df_processed.rds"),
+                            "the whole imputation (run 01_incidence_pipeline.Rmd)")
+df_poblaciones_voronoi_full <- leer_salida(
+  file.path(DIRS$intermediates, "poblacion_us_anual.rds"),
+  "facility-level N3 incidence (run 01_incidence_pipeline.Rmd)")
+df_poblaciones_district_clean <- leer_salida(
+  file.path(ruta_salida, "df_poblaciones_district_clean.xlsx"),
+  "district-level N3 incidence (run 00_prepare_databases.Rmd)")
+df_incidencia_anual_distrito <- leer_salida(
+  file.path(DIRS$pipeline, "df_incidencia_anual_distrito_2017-2025.xlsx"),
+  "the N2 vs N3 district table used by Fig. 4b (run 01_incidence_pipeline.Rmd)")
+cat("Inputs loaded:", nrow(df_processed), "facility-months\n")
+```
+
+```{r run-pipeline}
+
+# -- Step 1: Impute structural gaps --------------------------------------------
+df_n3 <- impute_structural_gaps(df_processed)
+
+# -- Step 1b: Whole-gap rule ---------------------------------------------------
+# Post-process on the imputed panel: an internal gap keeps its reconstruction
+# only if every month of it could be reconstructed. See Section C8.
+if (APPLY_GAP_CONTIGUITY_RULE) {
+  df_n3 <- apply_gap_contiguity_rule(df_n3)$df
+} else {
+  cat("Whole-gap rule disabled (APPLY_GAP_CONTIGUITY_RULE = FALSE).\n")
+}
+
+# -- Step 1b2: Study-period view ----------------------------------------------
+# The DHIS2 extract runs past the study period (the two most recent months are
+# excluded from all analyses, Methods (Study setting and data source)). Imputation itself uses the whole
+# panel, because those months are legitimate context for a facility's history,
+# but every count, coverage figure and total REPORTED below is taken on the
+# study period alone, so no table can disagree with the manuscript on how many
+# facility-months exist.
+df_n3_study <- df_n3 %>%
+  dplyr::filter(as.numeric(as.character(Ano)) <= MAX_ANO)
+
+cat(sprintf("\nStudy period: %d rows of %d (%d dropped beyond %d)\n",
+            nrow(df_n3_study), nrow(df_n3),
+            nrow(df_n3) - nrow(df_n3_study), MAX_ANO))
+
+# -- Step 1c: Why candidate gap-months were left as NA -------------------------
+fail_summary <- dplyr::bind_rows(
+  df_n3_study %>% dplyr::filter(inactive_structural_m, !fuera_operacion_m,
+                          !gap_imputed_m) %>%
+    dplyr::count(reason = gap_fail_m) %>% dplyr::mutate(age = "u5"),
+  df_n3_study %>% dplyr::filter(inactive_structural_M, !fuera_operacion_M,
+                          !gap_imputed_M) %>%
+    dplyr::count(reason = gap_fail_M) %>% dplyr::mutate(age = "5+")
+)
+cat("\nCandidate gap-months left as NA, by reason:\n")
+print(as.data.frame(fail_summary))
+
+# The same gap-months by year and province: identified, reconstructed and left
+# unfilled, with the reason for those left unfilled and the facility-months in
+# operation as denominator. A fall in reconstructed months can reflect gaps
+# left unfilled, so the unfilled ones are reported next to the corrections.
+otras_razones <- c("district_silent", "thin_comparator", "no_district_season",
+                   "short_history", "whole_gap_rule")
+gaps_anuales <- dplyr::bind_rows(lapply(c("m", "M"), function(ag) {
+  st <- paste0("inactive_structural_", ag); fu <- paste0("fuera_operacion_", ag)
+  im <- paste0("gap_imputed_", ag);         fa <- paste0("gap_fail_", ag)
+  df_n3_study %>%
+    dplyr::mutate(Ano          = as.integer(as.character(Ano)),
+                  en_operacion = !dplyr::coalesce(.data[[fu]], FALSE),
+                  hueco        = dplyr::coalesce(.data[[st]], FALSE) & en_operacion,
+                  rec          = hueco & dplyr::coalesce(.data[[im]], FALSE),
+                  razon        = dplyr::if_else(hueco & !rec,
+                                                dplyr::coalesce(as.character(.data[[fa]]), "unknown"),
+                                                NA_character_)) %>%
+    dplyr::group_by(Provincia, Ano) %>%
+    dplyr::summarise(
+      age                          = if (ag == "m") "u5" else "5+",
+      facility_months_in_operation = sum(en_operacion),
+      gap_months_identified        = sum(hueco),
+      gap_months_reconstructed     = sum(rec),
+      gap_months_unfilled          = sum(hueco & !rec),
+      unfilled_district_silent     = sum(razon %in% "district_silent"),
+      unfilled_thin_comparator     = sum(razon %in% "thin_comparator"),
+      unfilled_no_district_season  = sum(razon %in% "no_district_season"),
+      unfilled_short_history       = sum(razon %in% "short_history"),
+      unfilled_whole_gap_rule      = sum(razon %in% "whole_gap_rule"),
+      unfilled_other               = sum(!is.na(razon) & !razon %in% otras_razones),
+      .groups = "drop")
+}))
+
+pct_huecos <- function(d) d %>%
+  dplyr::mutate(pct_identified      = round(100 * gap_months_identified    / facility_months_in_operation, 2),
+                pct_reconstructed   = round(100 * gap_months_reconstructed / facility_months_in_operation, 2),
+                pct_unfilled        = round(100 * gap_months_unfilled      / facility_months_in_operation, 2),
+                pct_of_gaps_unfilled = round(100 * gap_months_unfilled / pmax(gap_months_identified, 1), 1))
+
+gaps_por_ano <- gaps_anuales %>%
+  dplyr::group_by(age, Ano) %>%
+  dplyr::summarise(dplyr::across(where(is.numeric), sum), .groups = "drop")
+gaps_por_ano <- dplyr::bind_rows(
+  gaps_por_ano,
+  gaps_por_ano %>% dplyr::group_by(Ano) %>%
+    dplyr::summarise(dplyr::across(where(is.numeric), sum), .groups = "drop") %>%
+    dplyr::mutate(age = "Both")) %>%
+  pct_huecos() %>%
+  dplyr::arrange(factor(age, levels = c("Both", "u5", "5+")), Ano)
+
+cat("\nStructural gap-months by year (national; both = facility-month-age records):\n")
+print(as.data.frame(gaps_por_ano %>% dplyr::filter(age == "Both") %>%
+                      dplyr::select(Ano, gap_months_identified, gap_months_reconstructed,
+                                    gap_months_unfilled, pct_identified, pct_unfilled,
+                                    pct_of_gaps_unfilled)))
+
+write_xlsx(list(reasons          = fail_summary,
+                by_year          = gaps_por_ano,
+                by_year_province = pct_huecos(gaps_anuales)),
+           file.path(DIRS$imp_tables, "Table_N3_NotReconstructed_Reasons.xlsx"))
+cat("OK Table_N3_NotReconstructed_Reasons.xlsx (sheets reasons, by_year, by_year_province)\n")
+
+# -- Step 1d: Months of whole-district silence ---------------------------------
+# District-months in which EVERY facility of the district that was in operation
+# was inside a structural gap (per age group; flag district_silent_m/M, set by
+# impute_structural_gaps()). With LEAVE_DISTRICT_SILENCE_UNFILLED = TRUE these
+# months are left empty (Reconstructed = 0).
+silencio_distrital <- dplyr::bind_rows(lapply(c("m", "M"), function(ag) {
+  df_n3_study %>%
+    dplyr::filter(.data[[paste0("district_silent_", ag)]],
+                  .data[[paste0("inactive_structural_", ag)]],
+                  !.data[[paste0("fuera_operacion_", ag)]]) %>%
+    dplyr::mutate(Ano = as.integer(as.character(Ano))) %>%
+    dplyr::group_by(Provincia, Distrito, Ano) %>%
+    dplyr::summarise(
+      Age             = if (ag == "m") "u5" else "5+",
+      Silent_months   = dplyr::n_distinct(Fecha),
+      Facility_months = dplyr::n(),
+      Facilities      = dplyr::n_distinct(US),
+      Reconstructed   = sum(.data[[paste0("gap_imputed_", ag)]], na.rm = TRUE),
+      .groups = "drop")
+}))
+
+if (nrow(silencio_distrital) > 0) {
+  silencio_distrital <- silencio_distrital %>%
+    dplyr::arrange(Provincia, Distrito, Ano, Age)
+  cat("\nWhole-district silence:", nrow(silencio_distrital),
+      "district-year x age rows,", sum(silencio_distrital$Facility_months),
+      "facility-months;", sum(silencio_distrital$Reconstructed), "reconstructed",
+      if (LEAVE_DISTRICT_SILENCE_UNFILLED) "(rule on: left empty)" else "(rule off)",
+      "\n")
+  print(as.data.frame(silencio_distrital))
+} else {
+  cat("\nNo district-month with every operating facility inside a structural gap.\n")
+}
+write_xlsx(silencio_distrital,
+           file.path(DIRS$imp_tables, "Table_N3_DistrictSilence.xlsx"))
+cat("OK Table_N3_DistrictSilence.xlsx\n")
+
+# -- Step 2: Coverage summary (Supplementary Table 1; read by 03b and 04) -----
+qc_gaps <- summarise_gap_imputation(df_n3_study)
+
+total_row <- qc_gaps %>%
+  summarise(across(where(is.numeric), sum)) %>%
+  mutate(
+    Provincia     = "NATIONAL TOTAL",
+    Pct_covered_m = round(100 * Imputed_m / pmax(Gap_rows_m, 1), 1),
+    Pct_covered_M = round(100 * Imputed_M / pmax(Gap_rows_M, 1), 1),
+    # Median_ratio_m must not be summed across provinces: a sum of medians is
+    # meaningless. The national figure is the median over all imputations,
+    # computed here from df_n3 rather than aggregated from provincial medians.
+    Median_ratio_m = round(median(c(df_n3_study$gap_ratio_m, df_n3_study$gap_ratio_M),
+                                  na.rm = TRUE), 2)
+  )
+
+coverage_with_total <- bind_rows(qc_gaps, total_row)
+
+write_xlsx(coverage_with_total,
+           file.path(DIRS$imp_tables, "QC_Gap_Imputation_By_Province.xlsx"))
+cat("OK QC_Gap_Imputation_By_Province.xlsx\n")
+
+# -- Step 3: Cross-validation --------------------------------------------------
+# CV_N_PLACEMENTS simulated gaps per facility and gap length, in different
+# positions; the metrics are computed over all of them. The confidence
+# intervals of Table 1 come from the cluster bootstrap of 03b, which resamples
+# facilities with all their placements.
+cv_results <- cross_validate_gap_imputation(df_processed,
+                                             gap_lengths  = c(4, 6),
+                                             n_placements = CV_N_PLACEMENTS)
+
+# How much the metrics move with where the simulated gaps fall: each placement
+# scored on its own, then the mean, minimum and maximum across placements.
+cv_por_colocacion <- attr(cv_results, "by_placement")
+cv_rango <- cv_por_colocacion %>%
+  dplyr::group_by(age, Gap_Length) %>%
+  dplyr::summarise(placements = dplyr::n(),
+                   dplyr::across(c(Spearman, Bias_pct, MAE, Within_10pct, Within_25pct),
+                                 list(mean = ~ round(mean(.x, na.rm = TRUE), 3),
+                                      min  = ~ min(.x, na.rm = TRUE),
+                                      max  = ~ max(.x, na.rm = TRUE))),
+                   .groups = "drop") %>%
+  dplyr::arrange(match(age, c("Both", "<5", "5+")), Gap_Length)
+cat("\nCross-validation metrics across placements of the simulated gaps:\n")
+print(as.data.frame(cv_rango))
+write_xlsx(list(summary = cv_rango, by_placement = cv_por_colocacion),
+           file.path(DIRS$imp_tables, "Table_N3_CV_ByPlacement.xlsx"))
+cat("OK Table_N3_CV_ByPlacement.xlsx\n")
+
+# Saved as .rds, not .xlsx: cv_results carries the per-row withheld-truth
+# sample in attr(cv_results, "eval_data"), which a spreadsheet export would
+# drop. 03b reads that attribute to bootstrap the CV confidence intervals.
+saveRDS(cv_results, file.path(DIRS$intermediates, "cv_results.rds"))
+cat("OK cv_results.rds\n")
+
+# -- Step 4: Save intermediate -------------------------------------------------
+saveRDS(df_n3, file.path(DIRS$intermediates, "df_n3.rds"))
+cat("OK df_n3.rds\n")
+
+# -- Step 5: Incidence tables --------------------------------------------------
+# Every N3 table also carries the cleaned cases before any correction (Raw_*:
+# confirmed + clinical, Cm + CM + NCm + NCM, after the C > TE rule of Step 01;
+# the "Monthly Cases" of its tables) and their incidence on the same
+# denominator, so cleaned and N3 can be compared row by row without joining the
+# Step 01 files.
+#
+# Every table also carries the cases of each age group, cleaned
+# and N3, next to the totals (suffix _u5 = under 5, _5plus = 5 and over):
+#   Raw_..._u5    = Cm + NCm      Raw_..._5plus = CM + NCM
+#   N3_..._u5     = N3m           N3_..._5plus  = N3M
+# _u5 + _5plus adds up to the total column of the same table. Cases only:
+# there is no population by age group, so incidence stays total only.
+
+# - Facility (US) level, monthly -
+df_incidencia_n3_us <- df_n3 %>%
+  mutate(Ano = as.numeric(Ano)) %>%
+  left_join(df_poblaciones_voronoi_full,
+            by = c("Provincia", "Distrito", "US", "Ano")) %>%
+  group_by(US, Distrito, Provincia, Ano, Mes) %>%
+  summarise(
+    N3m_sum    = if (all(is.na(N3m))) NA_real_ else sum(N3m, na.rm = TRUE),
+    N3M_sum    = if (all(is.na(N3M))) NA_real_ else sum(N3M, na.rm = TRUE),
+    Raw_Monthly_Cases = sum(Cm + CM + NCm + NCM, na.rm = TRUE),
+    Raw_Monthly_Cases_u5    = sum(Cm + NCm, na.rm = TRUE),
+    Raw_Monthly_Cases_5plus = sum(CM + NCM, na.rm = TRUE),
+    Population = first(Population_Used),
+    .groups    = "drop"
+  ) %>%
+  mutate(
+    Raw_Monthly_Incidence_per_1000 = if_else(
+      !is.na(Population),
+      Raw_Monthly_Cases * 1000 / Population,
+      NA_real_
+    ),
+    N3_Monthly_Cases = case_when(
+      is.na(N3m_sum) & is.na(N3M_sum) ~ NA_real_,
+      TRUE ~ rowSums(cbind(N3m_sum, N3M_sum), na.rm = TRUE)
+    ),
+    N3_Monthly_Incidence_per_1000 = if_else(
+      !is.na(Population),
+      N3_Monthly_Cases * 1000 / Population,
+      NA_real_
+    )
+  ) %>%
+  # N3 by age group.
+  dplyr::rename(N3_Monthly_Cases_u5 = N3m_sum, N3_Monthly_Cases_5plus = N3M_sum) %>%
+  dplyr::relocate(Raw_Monthly_Cases_u5, Raw_Monthly_Cases_5plus,
+                  .after = Raw_Monthly_Cases) %>%
+  dplyr::relocate(N3_Monthly_Cases_u5, N3_Monthly_Cases_5plus,
+                  .after = N3_Monthly_Cases) %>%
+  filter(!is.na(Population))
+
+write_xlsx(df_incidencia_n3_us,
+           file.path(DIRS$imp_tables, "df_incidencia_n3_us_mensual.xlsx"))
+cat("OK df_incidencia_n3_us_mensual.xlsx\n")
+
+# - District level, monthly -
+df_n3_distrito <- df_n3 %>%
+  mutate(Ano = as.numeric(Ano)) %>%
+  group_by(Provincia, Distrito, Fecha, Ano, Mes) %>%
+  summarise(
+    N3m = if (all(is.na(N3m))) NA_real_ else sum(N3m, na.rm = TRUE),
+    N3M = if (all(is.na(N3M))) NA_real_ else sum(N3M, na.rm = TRUE),
+    Raw_Monthly_Cases = safe_sum(Cm + CM + NCm + NCM),
+    Raw_Monthly_Cases_u5    = safe_sum(Cm + NCm),
+    Raw_Monthly_Cases_5plus = safe_sum(CM + NCM),
+    .groups = "drop"
+  ) %>%
+  # A district-month in which no facility has an N3 value (every facility in an
+  # edge period or an unreconstructed gap) is empty, not zero: the same rule as
+  # the facility table above and as the N2 district tables of Step 01.
+  mutate(N3_Monthly_Cases = if_else(is.na(N3m) & is.na(N3M), NA_real_,
+                                    rowSums(cbind(N3m, N3M), na.rm = TRUE)),
+         # Same values as N3m / N3M, under the names every other N3 table uses.
+         N3_Monthly_Cases_u5    = N3m,
+         N3_Monthly_Cases_5plus = N3M)
+
+# District census population for each district-year, the same helper Step 01
+# uses for the N1/N2 district tables (functions.R).
+pob_distrito_larga <- poblacion_larga(df_poblaciones_district_clean,
+                                      claves = c("Province", "District"))
+
+df_incidencia_n3_distrito <- df_n3_distrito %>%
+  unir_poblacion_anual(pob_distrito_larga,
+                       by = c("Provincia" = "Province", "Distrito" = "District")) %>%
+  mutate(
+    Population = if_else(Population == 0 | is.na(Population),
+                         NA_real_, Population),
+    N3_Monthly_Incidence_per_1000 = if_else(
+      !is.na(Population),
+      N3_Monthly_Cases * 1000 / Population, NA_real_
+    ),
+    Raw_Monthly_Incidence_per_1000 = if_else(
+      !is.na(Population),
+      Raw_Monthly_Cases * 1000 / Population, NA_real_
+    )
+  ) %>%
+  filter(!is.na(Population))
+
+write_xlsx(df_incidencia_n3_distrito,
+           file.path(DIRS$imp_tables, "df_incidencia_n3_distrito_mensual.xlsx"))
+cat("OK df_incidencia_n3_distrito_mensual.xlsx\n")
+
+# - Facility level, annual -
+df_incidencia_n3_anual_us <- df_incidencia_n3_us %>%
+  group_by(US, Distrito, Provincia, Ano) %>%
+  summarise(
+    Annual_Cases_N3  = safe_sum(N3_Monthly_Cases),
+    Annual_Cases_N3_u5     = safe_sum(N3_Monthly_Cases_u5),
+    Annual_Cases_N3_5plus  = safe_sum(N3_Monthly_Cases_5plus),
+    Annual_Cases_Raw = safe_sum(Raw_Monthly_Cases),
+    Annual_Cases_Raw_u5    = safe_sum(Raw_Monthly_Cases_u5),
+    Annual_Cases_Raw_5plus = safe_sum(Raw_Monthly_Cases_5plus),
+    Population       = first(na.omit(Population)),
+    .groups = "drop"
+  ) %>%
+  mutate(N3_Annual_Incidence_per_1000 = if_else(
+           !is.na(Population), Annual_Cases_N3 * 1000 / Population, NA_real_),
+         Raw_Annual_Incidence_per_1000 = if_else(
+           !is.na(Population), Annual_Cases_Raw * 1000 / Population, NA_real_))
+
+write_xlsx(df_incidencia_n3_anual_us,
+           file.path(DIRS$imp_tables, "df_incidencia_n3_anual_us.xlsx"))
+cat("OK df_incidencia_n3_anual_us.xlsx\n")
+
+# - District level, annual -
+df_incidencia_n3_anual_distrito <- df_incidencia_n3_distrito %>%
+  group_by(Provincia, Distrito, Ano) %>%
+  summarise(
+    Annual_Cases_N3  = safe_sum(N3_Monthly_Cases),
+    Annual_Cases_N3_u5     = safe_sum(N3_Monthly_Cases_u5),
+    Annual_Cases_N3_5plus  = safe_sum(N3_Monthly_Cases_5plus),
+    Annual_Cases_Raw = safe_sum(Raw_Monthly_Cases),
+    Annual_Cases_Raw_u5    = safe_sum(Raw_Monthly_Cases_u5),
+    Annual_Cases_Raw_5plus = safe_sum(Raw_Monthly_Cases_5plus),
+    Population       = first(na.omit(Population)),
+    .groups = "drop"
+  ) %>%
+  mutate(N3_Annual_Incidence_per_1000 = if_else(
+           !is.na(Population), Annual_Cases_N3 * 1000 / Population, NA_real_),
+         Raw_Annual_Incidence_per_1000 = if_else(
+           !is.na(Population), Annual_Cases_Raw * 1000 / Population, NA_real_))
+
+write_xlsx(df_incidencia_n3_anual_distrito,
+           file.path(DIRS$imp_tables, "df_incidencia_n3_anual_distrito.xlsx"))
+cat("OK df_incidencia_n3_anual_distrito.xlsx\n")
+
+# - Province level, monthly -
+# The monthly province base that Step 01 produces for N1/N2, here for N3: a
+# named object, exported in its own right, from which the annual province
+# table below is built.
+df_incidencia_n3_provincia_mensual <- df_incidencia_n3_distrito %>%
+  group_by(Provincia, Ano, Mes) %>%
+  summarise(Fecha             = first(Fecha),
+            N3_Monthly_Cases  = safe_sum(N3_Monthly_Cases),
+            N3_Monthly_Cases_u5     = safe_sum(N3_Monthly_Cases_u5),
+            N3_Monthly_Cases_5plus  = safe_sum(N3_Monthly_Cases_5plus),
+            Raw_Monthly_Cases = safe_sum(Raw_Monthly_Cases),
+            Raw_Monthly_Cases_u5    = safe_sum(Raw_Monthly_Cases_u5),
+            Raw_Monthly_Cases_5plus = safe_sum(Raw_Monthly_Cases_5plus),
+            Population        = sum(Population,       na.rm = TRUE),
+            .groups = "drop") %>%
+  mutate(N3_Monthly_Incidence_per_1000 = if_else(
+           !is.na(Population) & Population > 0,
+           N3_Monthly_Cases * 1000 / Population, NA_real_),
+         Raw_Monthly_Incidence_per_1000 = if_else(
+           !is.na(Population) & Population > 0,
+           Raw_Monthly_Cases * 1000 / Population, NA_real_)) %>%
+  dplyr::select(Provincia, Ano, Mes, Fecha,
+                N3_Monthly_Cases, N3_Monthly_Cases_u5, N3_Monthly_Cases_5plus,
+                Population, N3_Monthly_Incidence_per_1000,
+                Raw_Monthly_Cases, Raw_Monthly_Cases_u5, Raw_Monthly_Cases_5plus,
+                Raw_Monthly_Incidence_per_1000)
+
+write_xlsx(df_incidencia_n3_provincia_mensual,
+           file.path(DIRS$imp_tables, "df_incidencia_n3_provincia_mensual.xlsx"))
+cat("OK df_incidencia_n3_provincia_mensual.xlsx\n")
+
+# - Province level, annual -
+df_incidencia_n3_anual_provincia <- df_incidencia_n3_provincia_mensual %>%
+  group_by(Provincia, Ano) %>%
+  summarise(Annual_Cases_N3  = safe_sum(N3_Monthly_Cases),
+            Annual_Cases_N3_u5     = safe_sum(N3_Monthly_Cases_u5),
+            Annual_Cases_N3_5plus  = safe_sum(N3_Monthly_Cases_5plus),
+            Annual_Cases_Raw = safe_sum(Raw_Monthly_Cases),
+            Annual_Cases_Raw_u5    = safe_sum(Raw_Monthly_Cases_u5),
+            Annual_Cases_Raw_5plus = safe_sum(Raw_Monthly_Cases_5plus),
+            Population       = first(na.omit(Population)),
+            .groups = "drop") %>%
+  mutate(N3_Annual_Incidence_per_1000 = if_else(
+           !is.na(Population), Annual_Cases_N3 * 1000 / Population, NA_real_),
+         Raw_Annual_Incidence_per_1000 = if_else(
+           !is.na(Population), Annual_Cases_Raw * 1000 / Population, NA_real_))
+
+write_xlsx(df_incidencia_n3_anual_provincia,
+           file.path(DIRS$imp_tables, "df_incidencia_n3_anual_provincia.xlsx"))
+cat("OK df_incidencia_n3_anual_provincia.xlsx\n")
+
+# -- Step 6: Delta N3 vs N2 by district and year (Fig. 4b) -----------------
+
+# The annual N2 table by district comes from Step 01 (loaded above).
+{
+  df_delta_n3_anual <- df_incidencia_n3_anual_distrito %>%
+    left_join(
+      df_incidencia_anual_distrito %>%
+        mutate(
+          Distrito  = preprocess_text(Distrito),
+          Provincia = preprocess_text(Provincia),
+          Ano       = as.numeric(Ano)
+        ) %>%
+        dplyr::select(
+          Provincia, Distrito, Ano,
+          Annual_Cases = 'Annual Cases',
+          Annual_Cases_N2 = Adjusted_Annual_Cases,
+          N2_Annual_Incidence_per_1000 = Adjusted_Annual_Incidence_per_1000
+        ),
+      by = c("Provincia", "Distrito", "Ano")
+    ) %>%
+    mutate(
+      Delta_N3_N2     = Annual_Cases_N3 - coalesce(Annual_Cases_N2, 0),
+      # No pmax(): a district-year with N2 = 0 has no defined percentage
+      # change, and substituting a denominator of 1 would turn those rows into
+      # values in the millions of percent. Undefined stays NA.
+      Delta_N3_N2_pct = if_else(coalesce(Annual_Cases_N2, 0) > 0,
+                                100 * Delta_N3_N2 / Annual_Cases_N2,
+                                NA_real_)
+    )
+
+  write_xlsx(df_delta_n3_anual,
+             file.path(DIRS$imp_tables, "df_delta_n3_anual_distrito.xlsx"))
+  cat("OK df_delta_n3_anual created:", nrow(df_delta_n3_anual), "rows\n")
+  cat("  Years:", paste(sort(unique(df_delta_n3_anual$Ano)), collapse = ", "), "\n")
+}
+
+cat("\n--- Step 03 complete ---\n")
+cat("Panel:  ", file.path(DIRS$intermediates, "df_n3.rds"), "\n")
+cat("Tables: ", DIRS$imp_tables, "\n")
+```

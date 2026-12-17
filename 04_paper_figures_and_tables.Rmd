@@ -1,0 +1,3084 @@
+---
+title: "Malaria Incidence Pipeline — Step 04: Manuscript Figures and Tables"
+subtitle: "04_paper_figures_and_tables.Rmd"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, dpi = 150)
+```
+
+
+
+## Overview
+
+Every figure and table of the manuscript, and every number quoted in the text
+that is not printed in a table, from this one script. After a full run, the
+folder `04_paper/` holds the complete set, each file named with its
+manuscript number (`Supplementary_Fig_2_...` is Supplementary Fig. 2 of the paper,
+`Supplementary_Table_4_...` is Supplementary Table 4), plus `Paper_items_index.xlsx`, which
+lists every item, the file that holds it and the script that produces it.
+
+**This script reads only from disk.** It does not need the pipeline loaded in
+the session and it does not change any estimate: scripts 00 to 03c write their
+results to `.xlsx` and `.rds`, and everything below is drawn from those files,
+mostly from `intermediates/df_n3.rds`. Re-running it after a change of styling
+costs minutes rather than a full pipeline run. Run it after 03c.
+
+What it produces (manuscript numbering):
+
+| Manuscript item | Content | Section |
+|---|---|---|
+| Fig. 1 | Annual trends in data-quality metrics and corrections | Fig. 1 |
+| Fig. 2 | Facility-months requiring correction, by type and province | Fig. 2 |
+| Fig. 3 | National annual totals at each correction stage (a); national % change, cleaned to N3, with annual linear trend (b) | Fig. 3 |
+| Fig. 4 | District maps by year: % added N1 to N2 (a), N2 to N3 (b), % change in incidence cleaned to N3 (c) | Fig. 4 |
+| Supplementary Figs. 1–5 | Facility timelines; provincial trends in short-gap interpolation and structural gaps; cleaned vs N3 by province; % change by province; incidence maps at N1, N2, N3 | Supplementary Figs. 1–5 |
+| Supplementary Fig. 6, Supplementary Table 7 | Screening of anomalous reported values (and the verification list for the districts) | Anomaly screening |
+| Table 1 | Cross-validation by gap length, N2 and N3 rows | Manuscript tables |
+| Supplementary Tables 2, 3 | Impact of each correction stage on district and national incidence; district-years that move to another WHO stratum | Supplementary Tables 2 and 3 |
+| Supplementary Table 6 | N3 against the standard completeness adjustment (forms received) | Supplementary Table 6 |
+| Results (Classification of facility-month observations), Supplementary Note 1 | Sensitivity of the plausibility test for short zeros (the zero test) to its distribution, expected count and window, and the zero-test counts | Zero-test sensitivity |
+| Results (Cumulative impact of the correction stages) | Records with confirmed cases above tests (C > TE), where they end up, and the sensitivity with these records kept | C > TE |
+| Results (Cumulative impact of the correction stages) | Peaks of the monthly national correction (Fig. 3b) | Peaks of the national correction |
+| Abstract; Results (Cumulative impact of the correction stages; Spatial distribution of the corrections); Discussion | Correction against cases as reported, before the C > TE rule | Correction against reported cases |
+| Supplementary Tables 1, 4, 5 | Computed by 03, 03b and 03c; copied here under their manuscript names | Manuscript tables |
+| Results (Data completeness; Validation and anomaly screening) | Voronoi validation and footprint, N2 cross-validation by province and by season: computed by 02 and 03c, copied here | Manuscript tables |
+
+Supplementary Table 8 (gap taxonomy) is written by hand in the Supplementary
+Information and has no code output.
+
+**Study period.** The DHIS2 extract runs past the end of the study period, so
+everything below caps at `MAX_ANO` (2025, set in `functions.R`). Where a
+calculation needs the neighbouring months (the zero test, gap detection), it is
+done on the full series, exactly as in 01, and only the result is restricted
+to the study period.
+
+**Outputs** go to `<ruta_salida>/04_paper/figures/`,
+`<ruta_salida>/04_paper/tables/` and, for the verification list of the
+anomaly screening, `<ruta_salida>/04_paper/anomaly_screening/`.
+
+---
+
+## A — Configuration
+
+```{r config}
+# functions.R must sit in the same folder as this script. If "cannot open file
+# 'functions.R'" appears, set the working directory to this folder: in RStudio,
+# Session > Set Working Directory > To Source File Location.
+source("functions.R")
+
+library(readxl)
+library(writexl)
+library(patchwork)
+library(cowplot)
+library(sf)
+
+# Tables written by this script call the cleaned cases "Cleaned", as the paper
+# does; "Raw" is only the internal name of those columns.
+write_xlsx <- function(x, path, ...) {
+  limpio <- function(d) {
+    if (is.data.frame(d)) names(d) <- gsub("Raw", "Cleaned", names(d), fixed = TRUE)
+    d
+  }
+  writexl::write_xlsx(if (is.data.frame(x)) limpio(x) else lapply(x, limpio), path, ...)
+}
+
+# =============================================================================
+# CONFIGURATION -- EDIT THE PATHS BELOW BEFORE RUNNING THIS SCRIPT.
+# =============================================================================
+# Output folder of the whole pipeline: the same ruta_salida used in 00 and 01.
+ruta_salida <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/Bases_definitivas"
+
+# District-level administrative shapefile (ADM2), for the maps (Fig. 4 and
+# Supplementary Fig. 5).
+ruta_shapefile <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Mapas nivel 0 1/moz_admbnda_adm2_ine_20190607.shp"
+
+# Panel letters of multi-panel figures: "a" (lower case) or "A" (upper case).
+PANEL_TAG <- "a"
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+DIRS    <- make_output_dirs(ruta_salida)
+DIR_FIG <- DIRS$paper_fig
+DIR_TAB <- DIRS$paper_tab
+
+# Panel letters, in the case set by PANEL_TAG
+LET <- if (PANEL_TAG == "a") letters else LETTERS
+
+# Shared look. theme_malaria() and PAL come from functions.R.
+theme_fig <- theme_malaria()
+
+ANOS_PANEL <- ANO_INICIO:MAX_ANO
+```
+
+---
+
+## B — Load inputs
+
+Every input is named here with the figure it feeds, so a missing file gives a
+clear message naming what will not be produced rather than an error several
+hundred lines later.
+
+```{r load-inputs}
+leer <- leer_salida   # functions.R: stops with a message naming the figure
+
+# -- Facility-month panel with every pipeline flag (Figs. 1, 2 and 4a, Supplementary Figs. 1 and 6;
+#    Supplementary Tables 6 and 7; zero-test numbers of Results (Classification of facility-month
+#    observations) and Supplementary Note 1; C > TE numbers of Results (Cumulative impact of the
+#    correction stages))
+df_n3 <- leer(file.path(DIRS$intermediates, "df_n3.rds"),
+              "Figs. 1, 2, 4a and Supplementary Fig. 1")
+
+
+# -- National totals by stage and year (03b, Section B)
+df_qc_summary <- leer(file.path(DIRS$imp_tables, "Table_N3_QC_Summary.xlsx"), "Fig. 3a")
+
+# -- Annual district series, cleaned and N3 (maps)
+df_raw_dist_a <- leer(file.path(DIRS$pipeline, "df_incidencia_anual_distrito_2017-2025.xlsx"),
+                      "Fig. 4c, Supplementary Fig. 5")
+df_n3_dist_a  <- leer(file.path(DIRS$imp_tables, "df_incidencia_n3_anual_distrito.xlsx"),
+                      "Fig. 4c, Supplementary Fig. 5")
+df_delta_n3_a <- leer(file.path(DIRS$imp_tables, "df_delta_n3_anual_distrito.xlsx"),
+                      "Fig. 4b")
+
+# -- Provincial missingness trends (Supplementary Fig. 2)
+df_trends_prov <- leer(file.path(DIRS$qc_tables, "Table_Missingness_Trends_By_Province.xlsx"),
+                       "Supplementary Fig. 2")
+
+cat("All inputs loaded.\n")
+cat("  df_n3:", nrow(df_n3), "facility-months\n")
+```
+
+```{r prepare-series}
+# Cleaned (Raw_*) and N3 monthly district series on a common key, capped at MAX_ANO, with
+# their province and national totals. Built by preparar_series_mensuales()
+# (functions.R). Fig. 3b and Supplementary Figs. 3–4 come from these.
+series    <- preparar_series_mensuales(DIRS)
+df_raw_m  <- series$raw_m
+df_n3_m   <- series$n3_m
+df_prov_t <- series$prov_t
+df_nat_t  <- series$nat_t
+
+# A gap in a line chart is nearly always a month that never parsed into a
+# date rather than a plotting problem, so check both series before drawing.
+revisar_meses_faltantes(df_raw_m, "cleaned district-months")
+revisar_meses_faltantes(df_n3_m,  "N3 district-months")
+
+write_xlsx(df_nat_t %>% dplyr::select(Fecha, Raw_Cases, N3_Cases, Pct_Change_Cases_Nat),
+           file.path(DIR_TAB, "Data_National_PctChange_CleanedVsN3_Monthly.xlsx"))
+
+cat("National totals over the study period:\n")
+cat("  Cleaned:", format(sum(df_nat_t$Raw_Cases, na.rm = TRUE), big.mark = ","), "\n")
+cat("  N3: ", format(sum(df_nat_t$N3_Cases,  na.rm = TRUE), big.mark = ","), "\n")
+cat("  Change:",
+    round(100 * (sum(df_nat_t$N3_Cases, na.rm = TRUE) -
+                 sum(df_nat_t$Raw_Cases, na.rm = TRUE)) /
+          sum(df_nat_t$Raw_Cases, na.rm = TRUE), 2), "%\n")
+```
+
+```{r prepare-shapefile}
+# District polygons, with Maputo City's sub-districts merged into one unit so
+# the shapefile matches the pipeline's administrative units (functions.R).
+shp            <- cargar_shapefile(ruta_shapefile)
+shp_distritos  <- shp$distritos
+shp_provincias <- shp$provincias
+shp_norm       <- shp$norm
+```
+
+```{r map-helpers}
+# All map figures are saved at their final print size (inches) with text sizes
+# in real points, so they can be inserted into the manuscript at 100% scale.
+# Each figure is one row of annual maps per panel (2017 to MAX_ANO), with the
+# panel legend in a final column.
+
+TXT <- 7  # base text size, pt
+
+#' One row of annual district maps, no legend.
+#' `datos` must carry lowercase Provincia and Distrito to join on.
+#' `titulos` prints the year above each map (first row of a figure only).
+#' `continua` switches from a categorical fill to the shared incidence scale.
+mapas_fila <- function(datos, var_fill, colores = NULL, anos = ANOS_PANEL,
+                       titulos = TRUE, continua = FALSE) {
+  lapply(anos, function(yr) {
+    shp_yr <- shp_norm %>%
+      left_join(datos %>% filter(Ano == yr),
+                by = c("ADM2_PT" = "Distrito", "ADM1_PT" = "Provincia"))
+    escala <- if (continua) {
+      scale_fill_viridis_c(option = "viridis", na.value = "white",
+                           limits = c(0, escala_max), oob = scales::squish,
+                           direction = -1, guide = "none")
+    } else {
+      scale_fill_manual(values = colores, na.value = "lightgrey",
+                        drop = FALSE, guide = "none")
+    }
+    ggplot(shp_yr) +
+      geom_sf(aes(fill = .data[[var_fill]]), color = "white", linewidth = 0.03) +
+      geom_sf(data = shp_provincias, fill = NA, color = "black", linewidth = 0.15) +
+      escala +
+      labs(title = if (titulos) as.character(yr) else NULL) +
+      theme_void() +
+      theme(plot.title  = element_text(face = "bold", size = TXT, hjust = 0.5,
+                                       margin = margin(b = 1)),
+            plot.margin = margin(0, 0, 0, 0))
+  })
+}
+
+#' Categorical legend as a patchwork element. Every level is drawn, so a
+#' category absent from a given year still appears in the key.
+leyenda_cat <- function(colores, titulo) {
+  df_leg <- data.frame(categoria = factor(names(colores), levels = names(colores)),
+                       x = 1, y = 1)
+  p <- ggplot(df_leg, aes(x, y, fill = categoria)) +
+    geom_tile() +
+    scale_fill_manual(values = colores, drop = FALSE, name = titulo,
+                      labels = function(x) stringr::str_wrap(x, 20)) +
+    guides(fill = guide_legend(ncol = 1)) +
+    theme_void() +
+    theme(legend.title    = element_text(size = TXT, face = "bold"),
+          legend.text     = element_text(size = TXT - 0.5),
+          legend.key.size = unit(0.32, "cm"))
+  wrap_elements(full = cowplot::get_legend(p))
+}
+
+#' Continuous colour bar on the shared incidence scale (0 to escala_max).
+leyenda_cont <- function(titulo = "Cases per\n1,000") {
+  p <- ggplot(data.frame(x = 1, y = 1:2, z = c(0, escala_max)),
+              aes(x, y, fill = z)) +
+    geom_tile() +
+    scale_fill_viridis_c(option = "viridis", direction = -1,
+                         limits = c(0, escala_max), name = titulo,
+                         labels = scales::comma) +
+    theme_void() +
+    theme(legend.title      = element_text(size = TXT, face = "bold"),
+          legend.text       = element_text(size = TXT - 0.5),
+          legend.key.height = unit(1.1, "cm"),
+          legend.key.width  = unit(0.28, "cm"))
+  wrap_elements(full = cowplot::get_legend(p))
+}
+
+#' One figure panel: the annual maps plus a final column (legend or blank).
+fila_panel <- function(mapas, ultima = plot_spacer()) {
+  wrap_elements(full = wrap_plots(c(mapas, list(ultima)), nrow = 1,
+                                  widths = c(rep(1, length(mapas)), 1.9)))
+}
+
+tema_tags <- theme(plot.tag = element_text(size = TXT + 3, face = "bold"))
+```
+
+---
+
+## Fig. 1 — Annual trends in data-quality metrics and corrections
+
+Six quality metrics as a percentage of all facility-months, by year. The
+first three are the logical checks of Methods (Data cleaning and logical consistency checks); the next two are the
+pipeline's own interventions, and the last one the structural gaps it leaves
+unfilled, so the figure shows data problems and corrections on the same axis.
+
+```{r figure-1, fig.width=13, fig.height=9.5}
+df_trends_5 <- df_n3 %>%
+  mutate(Ano = as.numeric(Ano)) %>%
+  filter(!(fuera_operacion_m & fuera_operacion_M), Ano <= MAX_ANO) %>%
+  group_by(Ano) %>%
+  summarise(
+    Total_Meses        = n(),
+    Errores_Logicos    = sum(violacion_m | violacion_M, na.rm = TRUE),
+    Inconsistencias_TR = sum(cambio_m | cambio_M, na.rm = TRUE),
+    Exceso_Tratamiento = sum(exceso_tratados_m | exceso_tratados_M, na.rm = TRUE),
+    Imputaciones_N2    = sum(Fixed_m | Fixed_M, na.rm = TRUE),
+    Gaps_Reconstruidos = sum((inactive_structural_m & gap_imputed_m) |
+                             (inactive_structural_M & gap_imputed_M), na.rm = TRUE),
+    # structural gap-months left unfilled, either age group
+    Gaps_No_Reconstruidos = sum(
+      (coalesce(inactive_structural_m, FALSE) & !coalesce(fuera_operacion_m, FALSE) &
+         !coalesce(gap_imputed_m, FALSE)) |
+      (coalesce(inactive_structural_M, FALSE) & !coalesce(fuera_operacion_M, FALSE) &
+         !coalesce(gap_imputed_M, FALSE))),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Pct_Errores         = 100 * Errores_Logicos    / Total_Meses,
+    Pct_Inconsistencias = 100 * Inconsistencias_TR / Total_Meses,
+    Pct_Exceso_TR       = 100 * Exceso_Tratamiento / Total_Meses,
+    Pct_Imputations     = 100 * Imputaciones_N2    / Total_Meses,
+    Pct_Gaps_N3         = 100 * Gaps_Reconstruidos / Total_Meses,
+    Pct_Gaps_No_N3      = 100 * Gaps_No_Reconstruidos / Total_Meses
+  )
+
+# Legend labels as worded in the caption, and the structural gaps left
+# unfilled drawn next to the reconstructed ones.
+ETIQ_FIG1 <- c(
+  Pct_Exceso_TR       = "Treatment exceeding recorded diagnoses (TR > C + NC)",
+  Pct_Errores         = "Confirmed cases exceeding those tested (C > TE)",
+  Pct_Inconsistencias = "Treatments without recorded cases",
+  Pct_Imputations     = "Short zeros interpolated (N2)",
+  Pct_Gaps_N3         = "Structural gaps reconstructed (N3)",
+  Pct_Gaps_No_N3      = "Structural gaps not reconstructed")
+
+df_trends_5_long <- df_trends_5 %>%
+  dplyr::select(Ano, all_of(names(ETIQ_FIG1))) %>%
+  pivot_longer(-Ano, names_to = "Metric", values_to = "Percentage") %>%
+  mutate(Metric = factor(unname(ETIQ_FIG1[Metric]), levels = unname(ETIQ_FIG1)))
+
+# Linear trend of each metric over the annual values, the
+# same OLS as for the national correction (Fig. 3b). The p value of each metric
+# is quoted in Results (Temporal and provincial patterns in reporting).
+tendencias_fig1 <- df_trends_5_long %>%
+  group_by(Metric) %>%
+  group_modify(function(d, k) {
+    m  <- stats::lm(Percentage ~ Ano, data = d)
+    ci <- stats::confint(m)["Ano", ]
+    tibble::tibble(Slope_pp_per_year = round(stats::coef(m)[["Ano"]], 3),
+                   CI95_low  = round(ci[[1]], 3),
+                   CI95_high = round(ci[[2]], 3),
+                   p_value   = signif(summary(m)$coefficients["Ano", 4], 3),
+                   R2        = round(summary(m)$r.squared, 2),
+                   First_year = round(d$Percentage[which.min(d$Ano)], 2),
+                   Last_year  = round(d$Percentage[which.max(d$Ano)], 2))
+  }) %>%
+  ungroup()
+print(as.data.frame(tendencias_fig1))
+
+p_fig1 <- ggplot(df_trends_5_long,
+                 aes(x = Ano, y = Percentage, color = Metric, group = Metric)) +
+  geom_line(linewidth = 1.3) +
+  geom_point(size = 4, fill = "white", shape = 21, stroke = 1.6) +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0.1, 0.2))) +
+  scale_x_continuous(breaks = min(df_trends_5_long$Ano):max(df_trends_5_long$Ano)) +
+  scale_color_manual(values = setNames(
+    c("#27AE60", "#8E44AD", "#F39C12", "#d6604d", unname(PAL["n3"]), "grey55"),
+    unname(ETIQ_FIG1))) +
+  # No title in the image: the journal puts titles in the legend.
+  labs(x = NULL, y = "Percentage of Facility-Months (%)") +
+  theme_malaria(base_size = 16) +
+  theme(legend.position = "bottom", legend.direction = "vertical",
+        legend.text = element_text(size = 13),
+        axis.text.x = element_text(angle = 0, hjust = 0.5))
+
+ggsave(file.path(DIR_FIG, "Figure_1_Data_Quality_Trends.png"),
+       p_fig1, width = 13, height = 9.5, dpi = 300, bg = "white")
+write_xlsx(list(data   = df_trends_5 %>% mutate(across(where(is.numeric), ~round(.x, 2))),
+                trends = tendencias_fig1),
+           file.path(DIR_TAB, "Data_Figure_1_Data_Quality_Trends.xlsx"))
+print(p_fig1)
+cat("OK Figure_1_Data_Quality_Trends.png\n")
+```
+
+---
+
+## Fig. 2 — Facility-months requiring correction, by type and province
+
+The same three correction categories as Fig. 1, but cumulated over the whole
+period and broken out by province. Facility-months that needed no correction
+are deliberately excluded: they are the overwhelming majority and including
+them compresses everything else against the axis.
+
+```{r figure-2, fig.width=9, fig.height=6.5}
+df_barras <- df_n3 %>%
+  filter(!(fuera_operacion_m & fuera_operacion_M), Ano <= MAX_ANO) %>%
+  group_by(Provincia) %>%
+  summarise(
+    Total_Meses       = n(),
+    Imputaciones      = sum(Fixed_m | Fixed_M, na.rm = TRUE),
+    Gaps_N3           = sum((inactive_structural_m & gap_imputed_m) |
+                            (inactive_structural_M & gap_imputed_M), na.rm = TRUE),
+    Gaps_Sin_Resolver = sum((inactive_structural_m & !gap_imputed_m) |
+                            (inactive_structural_M & !gap_imputed_M), na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  provincia_a_ingles(factorise = FALSE) %>%
+  mutate(
+    `Short zeros interpolated (N2)`      = Imputaciones      / Total_Meses,
+    `Structural gaps reconstructed (N3)` = Gaps_N3           / Total_Meses,
+    `Structural gaps not reconstructed`  = Gaps_Sin_Resolver / Total_Meses
+  ) %>%
+  pivot_longer(cols = c(`Short zeros interpolated (N2)`, `Structural gaps reconstructed (N3)`,
+                        `Structural gaps not reconstructed`),
+               names_to = "Category", values_to = "Proportion") %>%
+  mutate(
+    Category  = factor(Category, levels = c("Short zeros interpolated (N2)",
+                                            "Structural gaps reconstructed (N3)",
+                                            "Structural gaps not reconstructed")),
+    Provincia = factor(Provincia, levels = rev(PROVINCE_ORDER_EN))
+  )
+
+p_fig2 <- ggplot(df_barras, aes(x = Proportion, y = Provincia, fill = Category)) +
+  geom_bar(stat = "identity", width = 0.65) +
+  scale_fill_manual(values = c(
+    "Short zeros interpolated (N2)"      = "#f4a582",
+    "Structural gaps reconstructed (N3)" = unname(PAL["n3"]),
+    "Structural gaps not reconstructed"  = unname(PAL["unimputed"])
+  )) +
+  # Breaks every 2 points, so that with accuracy = 1 every label is exact.
+  scale_x_continuous(labels = percent_format(accuracy = 1),
+                     breaks = seq(0, 1, by = 0.02),
+                     expand = expansion(mult = c(0, 0.08))) +
+  labs(x = "Proportion of Facility-Month Observations (%)",
+       y = NULL, fill = NULL) +
+  # Two rows, so the long labels fit in the width of the figure.
+  guides(fill = guide_legend(nrow = 2, byrow = TRUE)) +
+  theme_malaria(base_size = 16) +
+  theme(legend.position = "top", panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank(),
+        axis.text.y = element_text(face = "bold", size = 14, color = "grey30"),
+        legend.text = element_text(size = 13))
+
+ggsave(file.path(DIR_FIG, "Figure_2_Correction_By_Province.png"),
+       p_fig2, width = 9, height = 6.5, dpi = 300, bg = "white")
+datos_fig2 <- df_barras %>%
+  dplyr::select(Provincia, Category, Proportion) %>%
+  pivot_wider(names_from = Category, values_from = Proportion, values_fill = 0) %>%
+  mutate(across(where(is.numeric), ~round(.x * 100, 2)))
+write_xlsx(datos_fig2, file.path(DIR_TAB, "Data_Figure_2_Correction_By_Province.xlsx"))
+## Printed too, so the shares quoted in Results (Temporal and provincial patterns in reporting, Fig. 2) can be
+## checked from the report.
+cat("\nFig. 2 data (% of facility-months):\n")
+print(as.data.frame(datos_fig2 %>% dplyr::mutate(Total = rowSums(dplyr::across(where(is.numeric))))))
+print(p_fig2)
+cat("OK Figure_2_Correction_By_Province.png\n")
+```
+
+---
+
+## Fig. 3a — National annual case totals at each correction stage
+
+```{r figure-3a, fig.width=10, fig.height=5}
+# National totals by stage, computed once in 03b (Table_N3_QC_Summary.xlsx).
+df_stage_totals <- df_qc_summary %>%
+  dplyr::select(Ano, Raw_national, N1_national, N2_national, N3_national)
+
+df_stage_long <- df_stage_totals %>%
+  pivot_longer(-Ano, names_to = "Step", values_to = "Cases") %>%
+  mutate(Step = factor(Step,
+    levels = c("Raw_national", "N1_national", "N2_national", "N3_national"),
+    labels = c("Cleaned (C + NC)",
+               "N1: positivity-adjusted",
+               "N2: + short-gap interpolation",
+               "N3: + structural gap imputation")))
+
+# Cleaned cases are drawn so the panel starts where panel b is measured from
+# (the stage percentages in the text are relative to cleaned cases). Thin lines and a different
+# marker per stage: N2 and N3 differ by <0.2% of the national total, so with
+# thick lines and equal markers N2 is hidden under N3. N2 is an open circle
+# drawn around the N3 triangle.
+p_fig3a <- ggplot(df_stage_long, aes(x = Ano, y = Cases, color = Step, shape = Step, group = Step)) +
+  geom_line(linewidth = 0.5) +
+  geom_point(aes(size = Step), stroke = 0.7) +
+  scale_size_manual(values = c(1.8, 1.8, 3, 1.8), name = NULL) +
+  scale_color_manual(values = c(
+    "Cleaned (C + NC)"                  = unname(PAL["raw"]),
+    "N1: positivity-adjusted"         = unname(PAL["n1"]),
+    "N2: + short-gap interpolation"   = unname(PAL["n2"]),
+    "N3: + structural gap imputation" = unname(PAL["n3"])
+  ), name = NULL) +
+  scale_shape_manual(values = c(
+    "Cleaned (C + NC)"                  = 15,
+    "N1: positivity-adjusted"         = 16,
+    "N2: + short-gap interpolation"   = 1,
+    "N3: + structural gap imputation" = 17
+  ), name = NULL) +
+  scale_x_continuous(breaks = df_stage_totals$Ano) +
+  scale_y_continuous(labels = comma, name = "Annual cases (national total)") +
+  labs(title    = "National malaria case estimates by correction stage",
+       subtitle = "Cumulative correction, cleaned to N1 to N2 to N3",
+       x = NULL) +
+  theme_fig
+
+write_xlsx(df_stage_totals, file.path(DIR_TAB, "Data_Figure_3a_National_Stage_Totals.xlsx"))
+print(p_fig3a)
+```
+
+---
+
+## Fig. 3b — National percentage change in cases, cleaned to N3
+
+The same correction as panel a expressed as a percentage of the cleaned
+cases (C + NC after the C > TE rule of 01). The correction against the cases
+as reported, before that rule, is in "Results — Correction against reported
+cases".
+
+```{r figure-3b, fig.width=10, fig.height=4.6}
+p_fig3b <- ggplot(df_nat_t, aes(Fecha, Pct_Change_Cases_Nat)) +
+  geom_hline(yintercept = 0, colour = "grey60", linewidth = 0.4) +
+  geom_line(colour = unname(PAL["n3"]), linewidth = 0.7, na.rm = TRUE) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y",
+               expand = expansion(mult = c(.01, .02))) +
+  scale_y_continuous(labels = function(x) paste0("+", x, "%")) +
+  labs(title    = paste0("Total correction applied to the national case series, cleaned to N3 (2017-",
+                         MAX_ANO, ")"),
+       subtitle = "Percentage by which the corrected (N3) national case count exceeds the cleaned count",
+       x = NULL, y = "% change in cases, cleaned to N3") +
+  theme_fig +
+  theme(axis.text.x = element_text(angle = 0, hjust = 0.5, size = 11))
+
+print(p_fig3b)
+```
+
+### Linear trend in the annual national correction
+
+Fitted to the nine annual values rather than the monthly series: consecutive
+months are autocorrelated, so a monthly regression would understate the
+uncertainty of the slope.
+
+```{r trend-correction}
+df_anual_pct <- df_nat_t %>%
+  mutate(Ano = as.integer(format(Fecha, "%Y"))) %>%
+  filter(Ano <= MAX_ANO) %>%
+  group_by(Ano) %>%
+  summarise(Raw_Cases = sum(Raw_Cases, na.rm = TRUE),
+            N3_Cases  = sum(N3_Cases,  na.rm = TRUE), .groups = "drop") %>%
+  mutate(Pct_Change = 100 * (N3_Cases - Raw_Cases) / Raw_Cases)
+
+m_trend  <- lm(Pct_Change ~ Ano, data = df_anual_pct)
+ci_trend <- confint(m_trend)["Ano", ]
+
+tabla_trend <- tibble::tibble(
+  Slope_pp_per_year = round(unname(coef(m_trend)["Ano"]), 3),
+  CI95_lower        = round(unname(ci_trend[1]), 3),
+  CI95_upper        = round(unname(ci_trend[2]), 3),
+  p_value           = signif(summary(m_trend)$coefficients["Ano", 4], 3),
+  R2                = round(summary(m_trend)$r.squared, 3),
+  N_years           = nrow(df_anual_pct),
+  Pct_first_year    = round(first(df_anual_pct$Pct_Change), 2),
+  Pct_last_year     = round(last(df_anual_pct$Pct_Change), 2)
+)
+
+print(df_anual_pct)
+print(tabla_trend)
+write_xlsx(list(Annual_Pct_Change = df_anual_pct, Linear_Trend = tabla_trend),
+           file.path(DIR_TAB, "Table_Trend_National_Correction.xlsx"))
+cat(sprintf(
+  "Trend: %.2f percentage points per year (95%% CI %.2f to %.2f; p = %.3f; R2 = %.2f)\n",
+  tabla_trend$Slope_pp_per_year, tabla_trend$CI95_lower, tabla_trend$CI95_upper,
+  tabla_trend$p_value, tabla_trend$R2))
+```
+
+---
+
+## Fig. 3 — National stage totals and percentage change
+
+Panel a is the national annual total at each correction stage; panel b is the
+monthly percentage change from cleaned to N3, with the annual values (points) and
+the fitted linear trend (dashed).
+
+```{r figure-3-combined, fig.width=6.5, fig.height=6}
+tema_fig3 <- theme(
+  plot.title      = element_blank(),
+  plot.subtitle   = element_blank(),
+  axis.text       = element_text(size = TXT),
+  axis.text.x     = element_text(size = TXT, angle = 0, hjust = 0.5),
+  axis.title      = element_text(size = TXT + 1),
+  legend.text     = element_text(size = TXT),
+  legend.position = "bottom"
+)
+
+df_trend_plot <- df_anual_pct %>%
+  mutate(Fecha = as.Date(paste0(Ano, "-07-01")),
+         Fit   = unname(predict(m_trend, newdata = df_anual_pct)))
+
+p3A <- p_fig3a + tema_fig3 +
+  guides(colour = guide_legend(nrow = 2), shape = guide_legend(nrow = 2),
+         size = guide_legend(nrow = 2))
+
+p3B <- p_fig3b +
+  geom_point(data = df_trend_plot, aes(Fecha, Pct_Change),
+             inherit.aes = FALSE, size = 1.6, colour = "black") +
+  geom_line(data = df_trend_plot, aes(Fecha, Fit),
+            inherit.aes = FALSE, linetype = "dashed", linewidth = 0.5,
+            colour = "black") +
+  tema_fig3
+
+fig3 <- p3A / p3B +
+  plot_annotation(tag_levels = PANEL_TAG) & tema_tags
+
+ggsave(file.path(DIR_FIG, "Figure_3_National_Totals_and_PctChange.png"), fig3,
+       width = 6.5, height = 6, dpi = 300, bg = "white")
+ggsave(file.path(DIR_FIG, "Figure_3_National_Totals_and_PctChange.pdf"), fig3,
+       width = 6.5, height = 6, bg = "white")
+print(fig3)
+cat("OK Figure_3_National_Totals_and_PctChange\n")
+```
+
+---
+
+## Fig. 4a — N1 to N2 correction, by district and year
+
+Cases added by short-gap interpolation, as a percentage of the N1
+district-year total. All three panels of Fig. 4 share
+the same classes and palette, so a colour means the same size of correction
+in every panel.
+
+```{r figure-4a-data}
+# Shared classes and palette for panels a, b and c.
+# Decreases have their own class, so district-years whose incidence fell in
+# panel c (positivity adjustment) are not drawn as "No change". Panels a and b
+# cannot decrease.
+NIVELES_PCT <- c("Decrease (< -0.1%)", "No change (\u00b10.1%)", "Slight (0.1-5%)",
+                 "Moderate (5-20%)", "Large (20-50%)", "Extreme (>50%)",
+                 "No baseline that year")
+
+colores_pct <- c(
+  "Decrease (< -0.1%)"    = "#9ecae1",
+  "No change (\u00b10.1%)" = "grey92",
+  "Slight (0.1-5%)"       = "#fef0d9",
+  "Moderate (5-20%)"      = "#fdcc8a",
+  "Large (20-50%)"        = "#fc8d59",
+  "Extreme (>50%)"        = "#b30000",
+  "No baseline that year" = "#4d004b"
+)
+
+#' Percentage change to the shared classes. NA means the baseline was zero or
+#' absent, so the percentage is undefined rather than infinite.
+clasificar_pct <- function(x) {
+  factor(case_when(
+    is.na(x)  ~ "No baseline that year",
+    x < -0.1  ~ "Decrease (< -0.1%)",
+    x <= 0.1  ~ "No change (\u00b10.1%)",
+    x <= 5    ~ "Slight (0.1-5%)",
+    x <= 20   ~ "Moderate (5-20%)",
+    x <= 50   ~ "Large (20-50%)",
+    TRUE      ~ "Extreme (>50%)"
+  ), levels = NIVELES_PCT)
+}
+
+resumen_ajustes <- df_n3 %>%
+  mutate(Ano       = as.numeric(Ano),
+         Provincia = tolower(str_trim(Provincia)),
+         Distrito  = tolower(str_trim(Distrito)),
+         Distrito  = if_else(Provincia == "cidade de maputo",
+                             "cidade de maputo", Distrito),
+         # each age group counted only where that group is in operation
+         N1 = suma_edades_operativas(N1m, N1M, fuera_operacion_m, fuera_operacion_M),
+         N2 = suma_edades_operativas(N2m, N2M, fuera_operacion_m, fuera_operacion_M)) %>%
+  filter(Ano <= MAX_ANO) %>%
+  group_by(Provincia, Distrito, Ano) %>%
+  summarise(N1_cases = sum(N1, na.rm = TRUE),
+            N2_cases = sum(N2, na.rm = TRUE),
+            .groups = "drop") %>%
+  mutate(Delta_N2_N1_pct = if_else(N1_cases > 0,
+                                   100 * (N2_cases - N1_cases) / N1_cases,
+                                   NA_real_))
+
+dados_por_ano <- resumen_ajustes %>%
+  mutate(categoria = clasificar_pct(Delta_N2_N1_pct))
+
+write_xlsx(resumen_ajustes,
+           file.path(DIR_TAB, "Data_Figure_4a_N1toN2_PctCases.xlsx"))
+```
+
+---
+
+## Fig. 4b — N2 to N3 structural gap recovery, by district and year
+
+Cases added by structural gap imputation, as a percentage of the N2 baseline.
+Purple marks a district-year with no N2 baseline at all: reporting collapsed
+completely, so the percentage is undefined by construction and the annual
+figure rests entirely on reconstruction.
+
+```{r figure-4b-data}
+#' Maputo City is a single polygon in the shapefile. Its seven districts are
+#' summed (cases and population) before any percentage or rate is computed, as
+#' agregar_maputo_anual() does for the cleaned and N2 tables; relabelling them
+#' without summing would draw seven rows on one polygon.
+unir_maputo_n3 <- function(df) {
+  es_mpt <- tolower(df$Distrito) %in% DISTRITOS_MAPUTO_IDS
+  mpt <- df[es_mpt, ] %>%
+    group_by(Ano) %>%
+    summarise(across(any_of(c("Annual_Cases_N3", "Annual_Cases", "Annual_Cases_N2",
+                              "Population")),
+                     ~ sum(.x, na.rm = TRUE)),
+              .groups = "drop") %>%
+    mutate(Provincia = "cidade de maputo", Distrito = "cidade de maputo",
+           N3_Annual_Incidence_per_1000 = 1000 * Annual_Cases_N3 / Population)
+  if ("Annual_Cases_N2" %in% names(mpt))
+    mpt <- mpt %>%
+      mutate(N2_Annual_Incidence_per_1000 = 1000 * Annual_Cases_N2 / Population,
+             Delta_N3_N2     = Annual_Cases_N3 - Annual_Cases_N2,
+             Delta_N3_N2_pct = if_else(Annual_Cases_N2 > 0,
+                                       100 * Delta_N3_N2 / Annual_Cases_N2,
+                                       NA_real_))
+  bind_rows(df[!es_mpt, ], mpt)
+}
+
+df_delta_norm <- df_delta_n3_a %>%
+  mutate(
+    Provincia = tolower(str_trim(Provincia)),
+    Distrito  = tolower(str_trim(Distrito)),
+    Ano       = as.numeric(Ano)
+  ) %>%
+  unir_maputo_n3() %>%
+  mutate(categoria_delta = clasificar_pct(Delta_N3_N2_pct)) %>%
+  filter(Ano <= MAX_ANO)
+
+write_xlsx(df_delta_norm, file.path(DIR_TAB, "Data_Figure_4b_Structural_Recovery.xlsx"))
+```
+
+---
+
+## Fig. 4c — Total percentage change in annual incidence, cleaned to N3
+
+The total change from the cleaned to the corrected series. Unlike
+panels a and b, it also includes the positivity adjustment (cleaned to N1).
+
+```{r figure-4c-data}
+df_raw_a <- df_raw_dist_a %>%
+  mutate(Distrito  = preprocess_text(Distrito),
+         Provincia = preprocess_text(Provincia),
+         Ano       = as.numeric(Ano)) %>%
+  agregar_maputo_anual() %>%
+  filter(Ano <= MAX_ANO) %>%
+  dplyr::select(Provincia, Distrito, Ano,
+                Raw_Annual_Incidence = Annual_Incidence_per_1000)
+
+df_delta_inc <- df_n3_dist_a %>%
+  mutate(Distrito  = preprocess_text(Distrito),
+         Provincia = preprocess_text(Provincia),
+         Ano       = as.numeric(Ano)) %>%
+  unir_maputo_n3() %>%
+  filter(Ano <= MAX_ANO) %>%
+  dplyr::select(Provincia, Distrito, Ano, N3_Annual_Incidence_per_1000) %>%
+  left_join(df_raw_a, by = c("Provincia", "Distrito", "Ano")) %>%
+  mutate(
+    Delta_Incidence_pct = if_else(
+      coalesce(Raw_Annual_Incidence, 0) > 0,
+      100 * (N3_Annual_Incidence_per_1000 - Raw_Annual_Incidence) /
+        Raw_Annual_Incidence,
+      NA_real_),
+    Provincia = tolower(str_trim(Provincia)),
+    Distrito  = tolower(str_trim(Distrito)),
+    categoria_delta_inc = clasificar_pct(Delta_Incidence_pct)
+  )
+
+write_xlsx(df_delta_inc %>% dplyr::select(-categoria_delta_inc),
+           file.path(DIR_TAB, "Data_Figure_4c_Total_PctChange.xlsx"))
+```
+
+---
+
+## Fig. 4 — District maps, combined
+
+One row of annual maps per panel. The three panels share one set of classes
+and one legend. Landscape, 9 x 5.4 inches.
+
+```{r figure-4-combined, fig.width=9, fig.height=5.4}
+fila_A <- fila_panel(
+  mapas_fila(dados_por_ano, "categoria", colores_pct, titulos = TRUE))
+
+fila_B <- fila_panel(
+  mapas_fila(df_delta_norm, "categoria_delta", colores_pct, titulos = FALSE),
+  leyenda_cat(colores_pct, sprintf("%% change\n(%s: N1 to N2;\n%s: N2 to N3;\n%s: cleaned to N3)", LET[1], LET[2], LET[3])))
+
+fila_C <- fila_panel(
+  mapas_fila(df_delta_inc, "categoria_delta_inc", colores_pct, titulos = FALSE))
+
+fig4 <- fila_A / fila_B / fila_C +
+  plot_annotation(tag_levels = PANEL_TAG) & tema_tags
+
+ggsave(file.path(DIR_FIG, "Figure_4_District_Maps_Combined.png"), fig4,
+       width = 9, height = 5.4, dpi = 300, bg = "white")
+ggsave(file.path(DIR_FIG, "Figure_4_District_Maps_Combined.pdf"), fig4,
+       width = 9, height = 5.4, bg = "white")
+print(fig4)
+cat("OK Figure_4_District_Maps_Combined\n")
+```
+
+---
+
+## Supplementary Fig. 1 — Facility-level series: N2, N3 and linear interpolation
+
+A random sample of six facilities with at least three reconstructed gap-months
+(under-5 series). The grey line is the N2 series, the input to N3: it is
+missing during structural gaps and outside the facility's operational period,
+so it breaks there. Diamonds are the months N3 reconstructs; the dashed line is
+what linear interpolation across the same gap would have produced, joining the
+last observed month before the gap to the first one after it. Months left
+without a value are marked on the horizontal axis. The legend lists only the
+categories present in the sample drawn: if a future sample includes a
+structural gap that was not reconstructed, the entry "Structural gap, not
+reconstructed" (dark grey) appears and the caption of Supplementary Fig. 1 must
+mention it.
+
+```{r figure-s1-timelines, fig.width=7.2, fig.height=7.5}
+set.seed(2026)
+sample_us <- df_n3 %>%
+  mutate(Ano = as.integer(Ano)) %>%
+  filter(Ano <= MAX_ANO) %>%
+  group_by(Provincia, Distrito, US) %>%
+  summarise(n_imp = sum(gap_imputed_m, na.rm = TRUE), .groups = "drop") %>%
+  filter(n_imp >= 3) %>%
+  slice_sample(n = 6) %>%
+  dplyr::select(-n_imp)
+
+df_tl <- df_n3 %>%
+  mutate(Ano = as.integer(Ano), Fecha = as.Date(Fecha)) %>%
+  filter(Ano <= MAX_ANO) %>%
+  inner_join(sample_us, by = c("Provincia", "Distrito", "US")) %>%
+  arrange(Provincia, Distrito, US, Fecha) %>%
+  group_by(Provincia, Distrito, US) %>%
+  mutate(
+    imp    = coalesce(gap_imputed_m, FALSE),
+    edge   = coalesce(fuera_operacion_m, FALSE),
+    struct = coalesce(inactive_structural_m, FALSE),
+    unimp  = struct & !imp & !edge,
+    # N2 is undefined in structural gaps and outside the operational period.
+    N2_line = if_else(edge | struct, NA_real_, N2m),
+    # Linear interpolation over the observed N2 months, kept only across each
+    # reconstructed gap and at its two bounding observed months.
+    Interp_all = {
+      ok <- !is.na(N2_line)
+      if (sum(ok) >= 2) {
+        approx(as.numeric(Fecha)[ok], N2_line[ok],
+               xout = as.numeric(Fecha), rule = 1)$y
+      } else NA_real_
+    },
+    Interp = if_else(imp | lead(imp, default = FALSE) | lag(imp, default = FALSE),
+                     Interp_all, NA_real_),
+    Panel = paste0(str_to_title(US), "\n(", str_to_title(Distrito), ", ",
+                   str_to_title(Provincia), ")")
+  ) %>%
+  ungroup()
+
+niveles_estado <- c("Observed (N2)", "Reconstructed (N3)",
+                    "Structural gap, not reconstructed",
+                    "Outside operational period")
+
+df_pts <- bind_rows(
+  df_tl %>% filter(!is.na(N2_line)) %>%
+    transmute(Panel, Fecha, y = N2_line, Estado = "Observed (N2)"),
+  df_tl %>% filter(imp) %>%
+    transmute(Panel, Fecha, y = N3m, Estado = "Reconstructed (N3)"),
+  df_tl %>% filter(unimp) %>%
+    transmute(Panel, Fecha, y = 0, Estado = "Structural gap, not reconstructed"),
+  df_tl %>% filter(edge) %>%
+    transmute(Panel, Fecha, y = 0, Estado = "Outside operational period")
+) %>%
+  # Unused categories are dropped so the legend has no empty entries.
+  mutate(Estado = droplevels(factor(Estado, levels = niveles_estado)))
+
+p_s1_tl <- ggplot() +
+  geom_line(data = df_tl,
+            aes(Fecha, N2_line, linetype = "N2 series"),
+            colour = "grey60", linewidth = 0.35, na.rm = TRUE) +
+  geom_line(data = df_tl,
+            aes(Fecha, Interp, linetype = "Linear interpolation across the gap"),
+            colour = "grey25", linewidth = 0.45, na.rm = TRUE) +
+  geom_point(data = df_pts,
+             aes(Fecha, y, colour = Estado, shape = Estado),
+             size = 1.2, stroke = 0.5) +
+  facet_wrap(~ Panel, scales = "free_y", ncol = 2) +
+  scale_linetype_manual(values = c("N2 series" = "solid",
+                                   "Linear interpolation across the gap" = "dashed"),
+                        name = NULL) +
+  scale_colour_manual(values = c(
+    "Observed (N2)"                     = "#9ecae1",
+    "Reconstructed (N3)"                = unname(PAL["n3"]),
+    "Structural gap, not reconstructed" = "grey40",
+    "Outside operational period"        = "grey70"
+  ), name = NULL, drop = TRUE) +
+  scale_shape_manual(values = c(
+    "Observed (N2)"                     = 16,
+    "Reconstructed (N3)"                = 18,
+    "Structural gap, not reconstructed" = 1,
+    "Outside operational period"        = 1
+  ), name = NULL, drop = TRUE) +
+  scale_x_date(date_labels = "%Y", date_breaks = "2 years", name = NULL) +
+  scale_y_continuous(labels = comma, name = "Monthly malaria cases (under-5)") +
+  guides(linetype = guide_legend(order = 1, nrow = 1),
+         colour   = guide_legend(order = 2, nrow = 2),
+         shape    = guide_legend(order = 2, nrow = 2)) +
+  theme_fig +
+  theme(plot.title       = element_blank(),
+        plot.subtitle    = element_blank(),
+        strip.text       = element_text(size = TXT + 0.5, face = "bold"),
+        axis.text        = element_text(size = TXT),
+        axis.title.y     = element_text(size = TXT + 1),
+        legend.text      = element_text(size = TXT),
+        legend.position  = "bottom",
+        legend.box       = "vertical",
+        legend.spacing.y = unit(0, "pt"))
+
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_1_Facility_Timelines_N2_N3.png"),
+       p_s1_tl, width = 7.2, height = 7.5, dpi = 300, bg = "white")
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_1_Facility_Timelines_N2_N3.pdf"),
+       p_s1_tl, width = 7.2, height = 7.5, bg = "white")
+print(p_s1_tl)
+cat("OK Supplementary_Fig_1_Facility_Timelines_N2_N3\n")
+```
+
+---
+
+## Supplementary Fig. 2 — Provincial trends in short-gap interpolation and structural gaps
+
+```{r figure-s2-trends, fig.width=12, fig.height=8}
+# Same colours and wording as Figs. 1 and 2: N2 in salmon-red, structural
+# gaps in dark blue.
+ETIQ_S2 <- c("Short zeros interpolated (N2)", "Structural gaps (4+ months, before N3)")
+p_s2 <- df_trends_prov %>%
+  provincia_a_ingles() %>%   # English names, north to south
+  mutate(Metric = factor(Metric, levels = ETIQ_S2)) %>%
+  ggplot(aes(x = Ano, y = Percentage, color = Metric, group = Metric)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2, fill = "white", shape = 21, stroke = 1) +
+  scale_y_continuous(limits = c(0, 30)) +
+  scale_x_continuous(breaks = min(df_trends_prov$Ano):max(df_trends_prov$Ano)) +
+  scale_color_manual(values = setNames(c("#d6604d", unname(PAL["n3"])), ETIQ_S2)) +
+  facet_wrap(~ Provincia, ncol = 3) +
+  labs(x = NULL, y = "% Facility-Months") +
+  theme_fig +
+  theme(legend.position = "bottom", legend.title = element_blank(),
+        axis.text.x = element_text(angle = 45, hjust = 1))
+
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_2_Provincial_Trends_Gaps.png"),
+       p_s2, width = 12, height = 8, dpi = 300, bg = "white")
+print(p_s2)
+cat("OK Supplementary_Fig_2_Provincial_Trends_Gaps.png\n")
+```
+
+---
+
+## Supplementary Fig. 3 — Cleaned versus corrected monthly cases, by province
+
+Levels rather than percentages. The shaded bands separate the two corrections:
+salmon is what the positivity adjustment and short-gap interpolation add (cleaned to
+N2), dark blue what structural gap imputation adds on top of it (N2 to N3).
+
+```{r figure-s3-cleaned-n3, fig.width=14, fig.height=10}
+df_n2_prov <- df_raw_m %>%
+  provincia_a_ingles(factorise = FALSE) %>%
+  filter(Provincia %in% PROVINCE_ORDER_EN) %>%
+  group_by(Provincia, Fecha) %>%
+  summarise(Adj = sum(Adjusted_Monthly_Cases, na.rm = TRUE), .groups = "drop")
+
+df_gap_fig <- df_prov_t %>%
+  left_join(df_n2_prov, by = c("Provincia", "Fecha")) %>%
+  rename(Raw = Raw_Cases, N3 = N3_Cases) %>%
+  # North to south, as the caption says.
+  mutate(Provincia = factor(as.character(Provincia), levels = PROVINCE_ORDER_EN))
+
+p_figs3 <- ggplot(df_gap_fig, aes(x = Fecha)) +
+  geom_ribbon(aes(ymin = Raw, ymax = pmax(Raw, coalesce(Adj, Raw)),
+                  fill = "Cleaned to N2 (positivity adjustment and short-gap interpolation)"), alpha = 0.4) +
+  geom_ribbon(aes(ymin = pmax(Raw, coalesce(Adj, Raw)),
+                  ymax = pmax(pmax(Raw, coalesce(Adj, Raw)), coalesce(N3, Adj, Raw)),
+                  fill = "N2 to N3 (structural gap imputation)"), alpha = 0.4) +
+  scale_fill_manual(values = c(
+    "Cleaned to N2 (positivity adjustment and short-gap interpolation)" = "#f4a582",
+    "N2 to N3 (structural gap imputation)"                          = unname(PAL["n3"])
+  ), breaks = c("Cleaned to N2 (positivity adjustment and short-gap interpolation)",
+                "N2 to N3 (structural gap imputation)"), name = NULL) +
+  geom_line(aes(y = Raw, color = "Cleaned (C + NC)"), linewidth = 0.35, na.rm = TRUE) +
+  geom_line(aes(y = N3,  color = "Corrected (N3)"), linewidth = 0.45, na.rm = TRUE) +
+  scale_color_manual(values = c(
+    "Cleaned (C + NC)" = unname(PAL["raw"]),
+    "Corrected (N3)" = unname(PAL["n3"])
+  ), name = NULL) +
+  facet_wrap(~ Provincia, scales = "free_y", ncol = 3) +
+  scale_x_date(date_labels = "%Y", date_breaks = "2 years", name = NULL) +
+  scale_y_continuous(name = "Monthly cases", labels = comma) +
+  theme_fig +
+  theme(legend.position = "bottom")
+
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_3_Cleaned_vs_N3_By_Province.png"),
+       p_figs3, width = 14, height = 10, dpi = 300, bg = "white")
+print(p_figs3)
+cat("OK Supplementary_Fig_3_Cleaned_vs_N3_By_Province.png\n")
+```
+
+---
+
+## Supplementary Fig. 4 — Percentage change in cases, cleaned to N3, by province
+
+All panels share one vertical scale, so the size of a correction in Nampula is
+directly comparable with the size of one in Niassa. Lines break at real data
+gaps rather than being bridged across them. The same chunk writes the
+provincial percentages quoted in Results (Spatial distribution of the
+corrections), over the whole period and month by month.
+
+```{r figure-s4-pct-change, fig.width=15, fig.height=10}
+df_cases_pct <- df_prov_t %>%
+  partir_por_huecos(entidad = "Provincia", valor = "Pct_Change_Cases")
+
+p_figs4 <- ggplot(df_cases_pct,
+                  aes(x = Fecha, y = Pct_Change_Cases,
+                      group = interaction(Provincia, .segmento), color = Provincia)) +
+  geom_hline(yintercept = 0, linewidth = 0.3, color = "grey60") +
+  geom_line(linewidth = 0.5, na.rm = TRUE) +
+  facet_wrap(~ Provincia, ncol = 3) +
+  scale_color_manual(values = PROVINCE_COLORS, guide = "none") +
+  scale_x_date(breaks = breaks_width("1 year"), labels = etiqueta_anio, name = NULL) +
+  scale_y_continuous(name = "% change in cases, cleaned to N3",
+                     labels = function(x) paste0(x, "%")) +
+  theme_fig +
+  theme(axis.text.x = element_text(angle = 0, vjust = 0.5, hjust = 0.5, size = 11))
+
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_4_PctChange_By_Province.png"),
+       p_figs4, width = 15, height = 10, dpi = 300, bg = "white")
+print(p_figs4)
+cat("OK Supplementary_Fig_4_PctChange_By_Province.png\n")
+
+tabla_prov_pct <- df_prov_t %>%
+  group_by(Provincia) %>%
+  summarise(Raw_Cases = sum(Raw_Cases, na.rm = TRUE),
+            N3_Cases  = sum(N3_Cases,  na.rm = TRUE), .groups = "drop") %>%
+  mutate(Pct_Change = round(100 * (N3_Cases - Raw_Cases) / Raw_Cases, 2),
+         Share_of_National_Recovery =
+           round(100 * (N3_Cases - Raw_Cases) /
+                 sum(N3_Cases - Raw_Cases, na.rm = TRUE), 1),
+         Share_of_Raw_Cases = round(100 * Raw_Cases / sum(Raw_Cases), 1)) %>%
+  arrange(desc(Pct_Change))
+
+mensual_prov_pct <- df_prov_t %>%
+  transmute(Provincia, Fecha = as.Date(Fecha), Raw_Cases, N3_Cases,
+            Pct_Change = round(Pct_Change_Cases, 2)) %>%
+  arrange(Provincia, Fecha)
+
+write_xlsx(list(whole_period = tabla_prov_pct, monthly = mensual_prov_pct),
+           file.path(DIR_TAB, "Numbers_Provincial_PctChange.xlsx"))
+print(as.data.frame(tabla_prov_pct))
+cat("OK Numbers_Provincial_PctChange.xlsx\n")
+```
+
+---
+
+## Supplementary Fig. 5 — Annual incidence maps at each correction stage
+
+The same district-year incidence surface at N1 (a), N2 (b) and N3 (c), on one
+shared colour scale so the three panels are directly comparable.
+
+```{r figure-s5-maps, fig.width=9, fig.height=5.4}
+df_anual_stages <- df_raw_dist_a %>%
+  mutate(Distrito  = preprocess_text(Distrito),
+         Provincia = preprocess_text(Provincia),
+         Ano       = as.numeric(Ano)) %>%
+  agregar_maputo_anual() %>%
+  filter(Ano <= MAX_ANO) %>%
+  mutate(Provincia = tolower(str_trim(Provincia)),
+         Distrito  = tolower(str_trim(Distrito)))
+
+df_n3_anual_norm <- df_n3_dist_a %>%
+  mutate(Provincia = tolower(str_trim(Provincia)),
+         Distrito  = tolower(str_trim(Distrito)),
+         Ano       = as.numeric(Ano)) %>%
+  unir_maputo_n3() %>%
+  filter(Ano <= MAX_ANO)
+
+# One shared upper limit across all three stages, trimmed at the 99.5th
+# percentile so a single extreme district-year does not flatten the scale.
+escala_max <- min(1200, quantile(
+  c(df_anual_stages$Annual_Incidence_per_1000,
+    df_anual_stages$Adjusted_Annual_Incidence_per_1000,
+    df_n3_anual_norm$N3_Annual_Incidence_per_1000),
+  0.995, na.rm = TRUE))
+
+fila_inc_A <- fila_panel(
+  mapas_fila(df_anual_stages, "Annual_Incidence_per_1000",
+             continua = TRUE, titulos = TRUE))
+fila_inc_B <- fila_panel(
+  mapas_fila(df_anual_stages, "Adjusted_Annual_Incidence_per_1000",
+             continua = TRUE, titulos = FALSE),
+  leyenda_cont())
+fila_inc_C <- fila_panel(
+  mapas_fila(df_n3_anual_norm, "N3_Annual_Incidence_per_1000",
+             continua = TRUE, titulos = FALSE))
+
+fig_s5 <- fila_inc_A / fila_inc_B / fila_inc_C +
+  plot_annotation(tag_levels = PANEL_TAG) & tema_tags
+
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_5_Map_Annual_Incidence_N1_N2_N3.png"), fig_s5,
+       width = 9, height = 5.4, dpi = 300, bg = "white")
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_5_Map_Annual_Incidence_N1_N2_N3.pdf"), fig_s5,
+       width = 9, height = 5.4, bg = "white")
+print(fig_s5)
+cat("OK Supplementary_Fig_5_Map_Annual_Incidence_N1_N2_N3\n")
+```
+
+---
+
+## Supplementary Table 7 and Supplementary Fig. 6 — Screening of anomalous reported values
+
+Screens the reported values that enter the pipeline for anomalously high
+counts that could be recording errors. This is the screening described in
+Methods (Validation, disruption analysis and anomaly screening) and reported in Results (Validation and anomaly screening), Supplementary Table 7 and
+Supplementary Fig. 6.
+
+**This step only looks; it changes nothing.** It works on the facility-month
+panel written by 03 (`df_n3`, loaded in section B). No estimate of N1, N2 or N3
+depends on it.
+
+The screening, in four steps (thresholds in the `anomaly-config` chunk):
+
+1. **Expected value.** For every facility and age group with at least 24
+   observed months, the expected N1 of each month is the product of a year
+   effect and a calendar-month effect, estimated by median polish on a table of
+   years by calendar months of log(1 + N1). *Observed* months are months
+   reported and kept as reported: months interpolated in Stage 2, structural
+   gaps and months outside the facility's operation are excluded. Medians are
+   used so that an anomalous value cannot raise its own expectation.
+2. **Flag.** The deviation of each month from its expectation is a modified
+   z-score, z = 0.6745 × residual / MAD, where the residual is on the log scale
+   and MAD is the median absolute residual of the series. A value is flagged
+   when z > 3.5 and it exceeds its expectation by at least 10 cases.
+3. **Corroboration.** A flagged value is *corroborated by the district* when at
+   least three other facilities of the district have a z-score that month
+   (same age group) and their median is at least 1; *corroborated by the other
+   age group* when the z-score of the other age group of the same facility is at
+   least 2; otherwise it is *isolated*. Tests, treatments and all-cause
+   outpatient consultations of the same facility, month and age group get their
+   own expectation and z-score in the same way, and a variable *rises* with the
+   flagged value when its z-score exceeds 2. How closely each variable normally
+   follows N1 is measured by the Spearman correlation between their residuals
+   in the months that were not flagged.
+4. **Probable recording errors** (isolated values only): none of tests,
+   treatments and consultations rises; the other age group of the same facility
+   falls well below its expectation (z < −2) or was not observed that month
+   (cases probably recorded under the wrong age group); or treatments are fewer
+   than half the confirmed cases.
+
+Flagged values are **not corrected**: aggregate data cannot tell a recording
+error from a genuine local increase. The script quantifies how much the
+national N1 would change if they were replaced by their expected value, and
+lists them by facility, age group and month so that they can be checked against
+the facility registers.
+
+Outputs: `Supplementary_Table_7_Anomaly_Screening.xlsx` in `04_paper/tables/`, with the
+two parts of Supplementary Table 7 (sheets `S7_A_definitions` and `S7_B_isolated`),
+`key_numbers` (every number quoted in Methods (Validation, disruption analysis and anomaly screening) and Results (Validation and anomaly screening)) and, not in
+the manuscript, `by_class` (flagged values by class; shown graphically in
+Supplementary Fig. 6), `normal_correlation` and `by_threshold`;
+`Supplementary_Fig_6_Anomaly_Screening.png/.pdf` in
+`04_paper/figures/`; and, in
+`04_paper/anomaly_screening/`, `Anomalous_values_verification_list.xlsx`
+(every flagged value with its priority and reason; `readme` sheet in Portuguese
+and English).
+
+```{r anomaly-config}
+# Thresholds (Methods (Validation, disruption analysis and anomaly screening)). Changing any of them changes the manuscript numbers.
+Z_FLAG           <- 3.5   # modified z-score above which a value is flagged
+MIN_EXCESS       <- 10    # ... and minimum number of cases above the expected value
+MIN_MONTHS       <- 24    # observed months needed to estimate a series' expectation
+Z_DISTRICT       <- 1     # median z of the other facilities of the district
+MIN_FAC_DISTRICT <- 3     # other facilities of the district needed to judge it
+Z_OTHER_AGE      <- 2     # z of the other age group: corroborates if >= +2, misallocation if < -2
+Z_RISE           <- 2     # a report variable "rises" with the flagged value if its z > 2
+TR_MIN_RATIO     <- 0.5   # treatments below half the confirmed cases: inconsistent record
+RATIO_THRESHOLDS <- c(2, 3, 5, 10, 20)   # observed / expected, for the impact table
+
+DIR_ANOM <- file.path(DIRS$paper, "anomaly_screening")
+dir.create(DIR_ANOM, showWarnings = FALSE, recursive = TRUE)
+
+CLASSES  <- c("Isolated", "Corroborated by the other age group", "Corroborated by the district")
+PATTERNS <- c("A. Report follows (2 or 3 of consultations, tests and treatments rise)",
+              "B. Report partly follows (1 of the 3 rises)",
+              "C. Only N1 rises (consultations, tests and treatments as expected)")
+fmt <- function(x, d = 0) formatC(x, format = "f", digits = d, big.mark = ",")
+```
+
+### Facility-month panel, one row per facility, month and age group
+
+```{r anomaly-load}
+df <- df_n3   # loaded in section B
+
+fecha <- df$Fecha
+if (inherits(fecha, "POSIXt")) fecha <- format(fecha, "%Y-%m-01")
+fecha <- as.Date(format(as.Date(fecha), "%Y-%m-01"))
+col <- function(n) if (n %in% names(df)) df[[n]] else rep(NA, nrow(df))
+lgl <- function(x) dplyr::coalesce(as.logical(x), FALSE)
+if (!all(c("OPDm", "OPDM") %in% names(df)))
+  warning("OPDm / OPDM not found in df_n3 (re-run 00 and 01): the consultation checks will be empty.",
+          call. = FALSE)
+
+dl <- bind_rows(lapply(c("m", "M"), function(s) tibble(
+  prov = df$Provincia, dist = df$Distrito, us = df$US, fecha = fecha,
+  edad = ifelse(s == "m", "<5", "5+"),
+  C   = as.numeric(col(paste0("C", s))),  NC = as.numeric(col(paste0("NC", s))),
+  TE  = as.numeric(col(paste0("TE", s))), TR = as.numeric(col(paste0("TR", s))),
+  OPD = as.numeric(col(paste0("OPD", s))),
+  N1  = as.numeric(col(paste0("N1", s))),
+  tr_limited = lgl(col(paste0("tr_error_", s))),
+  struct = lgl(col(paste0("inactive_structural_", s))),
+  outside = lgl(col(paste0("fuera_operacion_", s))),
+  fixed = lgl(col(paste0("Fixed_", s)))))) %>%
+  # Consultations are used as recorded: a zero counts as zero consultations
+  mutate(ano = as.integer(format(fecha, "%Y")), mes = as.integer(format(fecha, "%m")),
+         uid = paste(prov, dist, us, sep = " | "),
+         valid = !outside & !struct, observed = valid & !fixed) %>%
+  filter(ano <= MAX_ANO) %>% arrange(uid, edad, fecha)
+
+N1_TOTAL <- sum(dl$N1[dl$valid], na.rm = TRUE)
+cat("Facility-month-age rows:", fmt(nrow(dl)), "| national N1 (valid months):", fmt(N1_TOTAL), "\n")
+```
+
+---
+
+### Expected value and modified z-score of every series
+
+The same function is applied to N1, tests (TE), treatments (TR) and outpatient
+consultations (OPD) of each facility and age group, using only observed months.
+
+```{r anomaly-expected}
+# Year x calendar-month expectation by median polish on log(1 + x).
+expected_mp <- function(ano, mes, x, use) {
+  out <- list(expected = rep(NA_real_, length(x)), resid = rep(NA_real_, length(x)))
+  if (sum(use & !is.na(x)) < 12) return(out)
+  anos <- sort(unique(ano)); idx <- which(use & !is.na(x))
+  mat <- matrix(NA_real_, length(anos), 12)
+  mat[cbind(match(ano[idx], anos), mes[idx])] <- log1p(x[idx])
+  rows_ok <- rowSums(!is.na(mat)) > 0; cols_ok <- colSums(!is.na(mat)) > 0
+  mp <- stats::medpolish(mat[rows_ok, cols_ok, drop = FALSE], na.rm = TRUE,
+                         trace.iter = FALSE, maxiter = 20)
+  ef <- rep(NA_real_, length(anos)); ef[rows_ok] <- mp$row
+  ec <- rep(NA_real_, 12); ec[cols_ok] <- mp$col
+  fit <- mp$overall + ef[match(ano, anos)] + ec[mes]
+  list(expected = pmax(expm1(fit), 0),
+       resid = ifelse(use & !is.na(x), log1p(x) - fit, NA_real_))
+}
+
+# Expected value, residual (log scale) and modified z-score of one variable.
+z_series <- function(g, v) {
+  x <- g[[v]]; use <- g$observed & !is.na(x)
+  out <- tibble(exp = rep(NA_real_, nrow(g)), res = NA_real_, z = NA_real_)
+  if (sum(use) >= MIN_MONTHS) {
+    e <- expected_mp(g$ano, g$mes, x, use)
+    mad_r <- stats::mad(e$resid, constant = 1, na.rm = TRUE)
+    out$exp <- e$expected; out$res <- e$resid
+    if (is.finite(mad_r) && mad_r > 0) out$z <- 0.6745 * e$resid / mad_r
+  }
+  out
+}
+
+VARS <- c("N1", "OPD", "TE", "TR")
+res <- dl %>% group_by(uid, edad) %>%
+  group_modify(function(g, k) {
+    for (v in VARS) {
+      o <- z_series(g, v)
+      g[[paste0("exp_", v)]] <- o$exp; g[[paste0("res_", v)]] <- o$res; g[[paste0("z_", v)]] <- o$z
+    }
+    g
+  }) %>% ungroup() %>%
+  mutate(ratio_N1 = N1 / pmax(exp_N1, 1), ratio_OPD = OPD / pmax(exp_OPD, 1),
+         ratio_TE = TE / pmax(exp_TE, 1), ratio_TR = TR / pmax(exp_TR, 1))
+
+n_evaluated <- sum(!is.na(res$z_N1) & res$observed)
+cat("Observed facility-month-age values with an expectation:", fmt(n_evaluated), "\n")
+```
+
+---
+
+### Flagged values, corroboration and probable recording errors
+
+```{r anomaly-flag}
+flags <- res %>% filter(observed, !is.na(z_N1), N1 > 0, z_N1 > Z_FLAG, N1 - exp_N1 >= MIN_EXCESS)
+
+# The other age group of the same facility, same month
+other <- res %>% transmute(uid, fecha, edad = ifelse(edad == "<5", "5+", "<5"),
+                           z_other_age = z_N1, other_observed = observed,
+                           other_valid = valid, other_interpolated = valid & fixed)
+# The other facilities of the district, same month and age group
+dz <- flags %>% distinct(uid, prov, dist, edad, fecha) %>%
+  inner_join(res %>% filter(!is.na(z_N1)) %>% select(prov, dist, edad, fecha, uid_o = uid, z_o = z_N1),
+             by = c("prov", "dist", "edad", "fecha"), relationship = "many-to-many") %>%
+  filter(uid_o != uid) %>% group_by(uid, edad, fecha) %>%
+  summarise(z_district = median(z_o), n_fac_district = n(), .groups = "drop")
+
+flags <- flags %>%
+  left_join(other, by = c("uid", "fecha", "edad")) %>%
+  left_join(dz, by = c("uid", "edad", "fecha")) %>%
+  mutate(
+    excess = N1 - exp_N1,
+    class = case_when(
+      !is.na(z_district) & n_fac_district >= MIN_FAC_DISTRICT & z_district >= Z_DISTRICT ~ CLASSES[3],
+      !is.na(z_other_age) & z_other_age >= Z_OTHER_AGE ~ CLASSES[2],
+      TRUE ~ CLASSES[1]),
+    class = factor(class, levels = CLASSES),
+    rise_TR  = !is.na(z_TR)  & z_TR  > Z_RISE,
+    rise_TE  = !is.na(z_TE)  & z_TE  > Z_RISE,
+    rise_OPD = !is.na(z_OPD) & z_OPD > Z_RISE,
+    has_OPD  = !is.na(z_OPD),
+    n_rise   = rise_OPD + rise_TE + rise_TR,
+    pattern  = factor(case_when(n_rise >= 2 ~ PATTERNS[1], n_rise == 1 ~ PATTERNS[2], TRUE ~ PATTERNS[3]),
+                      levels = PATTERNS),
+    # Probable recording-error patterns (used for isolated values)
+    err_no_rise    = n_rise == 0,
+    err_other_age  = coalesce(!other_observed, FALSE) | (!is.na(z_other_age) & z_other_age < -Z_OTHER_AGE),
+    err_tr_below_c = C > 0 & TR < TR_MIN_RATIO * C,
+    probable_error = class == CLASSES[1] & (err_no_rise | err_other_age | err_tr_below_c),
+    other_age_status = case_when(
+      is.na(other_valid)                            ~ "No series for the other age group",
+      !other_valid                                  ~ "Outside operation or structural gap",
+      coalesce(other_interpolated, FALSE)           ~ "Interpolated in Stage 2 (cases may be counted twice)",
+      is.na(z_other_age)                            ~ "Observed, no expectation (short series)",
+      z_other_age >= Z_OTHER_AGE                    ~ "Rises (z >= 2)",
+      z_other_age < -Z_OTHER_AGE                    ~ "Falls (z < -2)",
+      TRUE                                          ~ "As expected"))
+
+# Effect on the national N1 total if the value were replaced by its expected
+# value. Pattern (b) alone points to cases recorded under the wrong age group,
+# which leaves the facility total unchanged: it counts only where the other age
+# group was interpolated in Stage 2 (the cases may then be counted twice).
+flags <- flags %>%
+  mutate(excess_total = ifelse(err_no_rise | err_tr_below_c |
+                                 (err_other_age & coalesce(other_interpolated, FALSE)) |
+                                 !probable_error,
+                               excess, 0))
+iso   <- flags %>% filter(class == CLASSES[1])
+corr  <- flags %>% filter(class != CLASSES[1])
+errs  <- flags %>% filter(probable_error)
+cat(sprintf("Flagged: %s (%s isolated; %s probable recording errors)\n",
+            fmt(nrow(flags)), fmt(nrow(iso)), fmt(nrow(errs))))
+```
+
+---
+
+### How closely the report variables normally follow N1
+
+Spearman correlation between the residuals of N1 and those of each other
+variable, series by series, in the observed months that were not flagged
+(series with at least 24 such months). Median and interquartile range across
+series.
+
+```{r anomaly-normal-correlation}
+keys_flag <- paste(flags$uid, flags$edad, flags$fecha)
+normal <- res %>% filter(observed, !paste(uid, edad, fecha) %in% keys_flag)
+cor_series <- normal %>% group_by(uid, edad) %>%
+  summarise(across(c(res_TR, res_TE, res_OPD), function(x) {
+    ok <- !is.na(x) & !is.na(res_N1)
+    if (sum(ok) >= MIN_MONTHS) suppressWarnings(stats::cor(res_N1[ok], x[ok], method = "spearman")) else NA_real_
+  }, .names = "r_{.col}"), .groups = "drop")
+normal_correlation <- bind_rows(lapply(c(Treatments = "r_res_TR", Tests = "r_res_TE",
+                                         `Outpatient consultations` = "r_res_OPD"), function(cn) {
+  r <- cor_series[[cn]]
+  tibble(series = sum(!is.na(r)), median = round(median(r, na.rm = TRUE), 2),
+         p25 = round(stats::quantile(r, 0.25, na.rm = TRUE, names = FALSE), 2),
+         p75 = round(stats::quantile(r, 0.75, na.rm = TRUE, names = FALSE), 2))
+}), .id = "variable")
+knitr::kable(normal_correlation)
+```
+
+---
+
+### Supplementary Table 7 and key numbers
+
+```{r anomaly-table-s7}
+pct_n1 <- function(x) 100 * sum(x) / N1_TOTAL
+
+S7_A <- tibble(
+  Step = c("1. Series screened", "2. Expected value", "3. Deviation", "4. Flag",
+           "5. Corroboration by the district", "6. Corroboration by the other age group",
+           "7. Class", "8. Report variables", "9. Probable recording error (isolated values)",
+           "10. Handling"),
+  Rule = c("N1 of each facility and age group; observed months only (months interpolated in Stage 2, structural gaps and months outside operation excluded)",
+           "Median polish of log(1 + N1) on a table of years x calendar months; expected = exp(overall + year effect + month effect) - 1",
+           "Modified z-score: z = 0.6745 x residual / MAD, residual on the log scale, MAD = median absolute residual of the series",
+           "Anomalously high value",
+           "Median z-score of the other facilities of the district with a z-score in the same month and age group",
+           "z-score of the other age group of the same facility in the same month",
+           "Corroborated (by the district or the other age group) or isolated",
+           "Tests, treatments and all-cause outpatient consultations of the same facility, month and age group, each with its own expected value and z-score (steps 2-3)",
+           "Any of: (a) none of the three report variables rises; (b) other age group well below its expectation or not observed in that month; (c) treatments fewer than half the confirmed cases",
+           "Not corrected; change in the national N1 total if replaced by the expected value quantified; listed for verification against facility registers"),
+  Threshold = c(paste0(">= ", MIN_MONTHS, " observed months"), "-", "-",
+                paste0("z > ", Z_FLAG, " and >= ", MIN_EXCESS, " cases above expected"),
+                paste0(">= ", MIN_FAC_DISTRICT, " facilities and median z >= ", Z_DISTRICT),
+                paste0("z >= ", Z_OTHER_AGE),
+                "District checked first",
+                paste0("Rises if z > ", Z_RISE),
+                paste0("(b) z < -", Z_OTHER_AGE, "; (c) TR < ", TR_MIN_RATIO, " x C"),
+                "-"))
+
+by_class <- function(d) tibble(
+  `Values flagged` = nrow(d),
+  `% of values evaluated` = round(100 * nrow(d) / n_evaluated, 2),
+  `Median observed / expected` = round(median(d$ratio_N1), 1),
+  `Treatments also rise (%)` = round(100 * mean(d$rise_TR), 1),
+  `Tests also rise (%)` = round(100 * mean(d$rise_TE), 1),
+  `Consultations also rise (% of values with consultations reported)` = round(100 * mean(d$rise_OPD[d$has_OPD]), 1),
+  `Cases above expected` = round(sum(d$excess)),
+  `% of national N1` = round(pct_n1(d$excess), 3))
+flagged_by_class <- bind_rows(lapply(split(flags, flags$class), by_class), .id = "Class") %>%
+  bind_rows(by_class(flags) %>% mutate(Class = "All flagged values"))
+flagged_by_class <- tibble(Indicator = names(flagged_by_class)[-1]) %>%
+  bind_cols(as_tibble(setNames(lapply(seq_len(nrow(flagged_by_class)), function(i) unlist(flagged_by_class[i, -1])), flagged_by_class$Class)))
+
+# From general to particular. Effect on national N1: excess_total (see above);
+# for row (b) only the values whose other age group was interpolated count.
+row_c <- function(lab, d, efecto = d$excess) tibble(`Isolated values` = lab, Values = nrow(d),
+                                 `Cases above expected` = round(sum(d$excess)),
+                                 `Effect on national N1 (%)` = round(pct_n1(efecto), 3))
+b_d <- iso %>% filter(err_other_age)
+S7_B <- bind_rows(
+  row_c("All isolated values", iso),
+  bind_rows(lapply(c(3, 5, 10), function(u) row_c(paste0("Isolated values >= ", u, " x expected"), iso %>% filter(ratio_N1 >= u)))),
+  row_c("(a) No rise in tests, treatments or consultations", iso %>% filter(err_no_rise)),
+  row_c("(b) Other age group well below expected or not observed", b_d,
+        b_d$excess[coalesce(b_d$other_interpolated, FALSE)]),
+  row_c("(c) Treatments fewer than half the confirmed cases", iso %>% filter(err_tr_below_c)),
+  row_c("Probable recording errors: any of (a)-(c)", errs, errs$excess_total))
+
+by_threshold <- bind_rows(lapply(c(1, RATIO_THRESHOLDS), function(u) flags %>% filter(ratio_N1 >= u) %>%
+  group_by(class, .drop = FALSE) %>% summarise(values = n(), excess = round(sum(excess)), .groups = "drop") %>%
+  mutate(threshold = ifelse(u == 1, "All flagged", paste0(">= ", u, " x expected")),
+         pct_national_N1 = round(100 * excess / N1_TOTAL, 3))))
+
+rv <- function(v, d) round(100 * mean(d[[v]]), 1)
+key_numbers <- tribble(
+  ~indicator, ~value, ~used_in,
+  "Facility-month-age values evaluated (observed, series >= 24 months)", n_evaluated, "Results (Validation and anomaly screening)",
+  "Values flagged", nrow(flags), "Results (Validation and anomaly screening)",
+  "Values flagged (% of evaluated)", round(100 * nrow(flags) / n_evaluated, 2), "Results (Validation and anomaly screening)",
+  "Corroborated by the district", sum(flags$class == CLASSES[3]), "Results (Validation and anomaly screening); Supplementary Table 7",
+  "Corroborated by the other age group", sum(flags$class == CLASSES[2]), "Results (Validation and anomaly screening); Supplementary Table 7",
+  "Isolated", nrow(iso), "Results (Validation and anomaly screening); Supplementary Table 7",
+  "Median observed / expected, isolated", round(median(iso$ratio_N1), 1), "Results (Validation and anomaly screening)",
+  "Median observed / expected, corroborated", round(median(corr$ratio_N1), 1), "Results (Validation and anomaly screening)",
+  "Treatments also rise (%), isolated", rv("rise_TR", iso), "Results (Validation and anomaly screening)",
+  "Treatments also rise (%), corroborated", rv("rise_TR", corr), "Results (Validation and anomaly screening)",
+  "Tests also rise (%), isolated", rv("rise_TE", iso), "Results (Validation and anomaly screening)",
+  "Tests also rise (%), corroborated", rv("rise_TE", corr), "Results (Validation and anomaly screening)",
+  "Consultations also rise (% with consultations), isolated", round(100 * mean(iso$rise_OPD[iso$has_OPD]), 1), "Results (Validation and anomaly screening)",
+  "Consultations also rise (% with consultations), corroborated", round(100 * mean(corr$rise_OPD[corr$has_OPD]), 1), "Results (Validation and anomaly screening)",
+  "Normal-month correlation with N1: treatments", normal_correlation$median[1], "Methods (Validation, disruption analysis and anomaly screening); Results (Validation and anomaly screening)",
+  "Normal-month correlation with N1: tests", normal_correlation$median[2], "Methods (Validation, disruption analysis and anomaly screening); Results (Validation and anomaly screening)",
+  "Normal-month correlation with N1: consultations", normal_correlation$median[3], "Methods (Validation, disruption analysis and anomaly screening); Results (Validation and anomaly screening)",
+  "Isolated, no report variable rises: values", sum(iso$err_no_rise), "Supplementary Table 7",
+  "Isolated, other age group low or not observed: values", sum(iso$err_other_age), "Supplementary Table 7",
+  "Isolated, treatments < half confirmed: values", sum(iso$err_tr_below_c), "Supplementary Table 7",
+  "Probable recording errors: values", nrow(errs), "Results (Validation and anomaly screening)",
+  "Probable recording errors: cases above expected", round(sum(errs$excess)), "Results (Validation and anomaly screening)",
+  "Probable recording errors: % of national N1", round(pct_n1(errs$excess_total), 3), "Results (Validation and anomaly screening)",
+  "Probable recording errors: % of national N1 counting all of pattern (b)", round(pct_n1(errs$excess), 3), "-",
+  "Pattern (b): cases above expected where the other age group was interpolated", round(sum(b_d$excess[coalesce(b_d$other_interpolated, FALSE)])), "Supplementary Table 7",
+  "All isolated: cases above expected", round(sum(iso$excess)), "Results (Validation and anomaly screening)",
+  ## denominator of the consultation rises (note of Supplementary Table 7)
+  "Isolated values with consultations reported", sum(iso$has_OPD), "Supplementary Table 7 note",
+  "All isolated: % of national N1", round(pct_n1(iso$excess), 3), "Results (Validation and anomaly screening)",
+  "Isolated >= 5 x expected: % of national N1", round(pct_n1(iso$excess[iso$ratio_N1 >= 5]), 3), "Results (Validation and anomaly screening)",
+  "Flagged values in months with treatments limited to TE + NC", sum(flags$tr_limited), "-",
+  "National N1 (valid months, denominator of the %)", round(N1_TOTAL), "-")
+
+write_xlsx(list(S7_A_definitions = S7_A, S7_B_isolated = S7_B, by_class = flagged_by_class,
+                key_numbers = key_numbers, normal_correlation = normal_correlation,
+                by_threshold = by_threshold),
+           file.path(DIR_TAB, "Supplementary_Table_7_Anomaly_Screening.xlsx"))
+knitr::kable(flagged_by_class)
+knitr::kable(S7_B)
+knitr::kable(key_numbers)
+```
+
+---
+
+### Supplementary Fig. 6
+
+(a) Size of the flagged values (observed / expected) by class; (b) % of
+flagged values in which treatments, tests and consultations rise in the same
+month, with the normal-month correlation of each with N1; (c) change in the
+national N1 if isolated values were replaced by their expected value.
+
+```{r anomaly-figure-s6, fig.width = 8, fig.height = 7}
+#' Supplementary Fig. 6: screening of anomalous reported values.
+#'
+#'   ratios  one row per flagged value: class, ratio (observed / expected)
+#'   rises   one row per class x report variable: variable, class, pct
+#'           (% of flagged values in which that variable also rises), r
+#'           (median correlation with N1 in months not flagged)
+#'   impact  one row per bar of panel c: label, pct_n1 (% of the national N1
+#'           removed if those values were replaced by their expected value),
+#'           n (values)
+#' Returns a patchwork object (A and B on top, C below).
+plot_figure_s6 <- function(ratios, rises, impact) {
+  COL_CLASS <- c("Isolated" = "#d1495b",
+                 "Corroborated by the other age group" = "#edae49",
+                 "Corroborated by the district" = "#00798c")
+  th <- ggplot2::theme_minimal(base_size = 10) +
+    ggplot2::theme(panel.grid.minor = ggplot2::element_blank(),
+                   panel.border = ggplot2::element_rect(colour = "grey85", fill = NA),
+                   legend.position = "top",
+                   plot.title = ggplot2::element_text(face = "bold", size = 10.5),
+                   plot.background = ggplot2::element_rect(fill = "white", colour = NA))
+  ratios$class <- factor(ratios$class, levels = names(COL_CLASS))
+  rises$class  <- factor(rises$class, levels = names(COL_CLASS))
+
+  pA <- ggplot2::ggplot(ratios, ggplot2::aes(ratio, colour = class)) +
+    ggplot2::geom_freqpoly(ggplot2::aes(y = ggplot2::after_stat(100 * density * width)),
+                           bins = 30, linewidth = 0.8) +
+    ggplot2::geom_vline(xintercept = c(3, 5, 10), linetype = 2, colour = "grey55") +
+    ggplot2::scale_x_log10(breaks = c(2, 3, 5, 10, 20, 50),
+                           labels = function(x) paste0(x, "×")) +
+    ggplot2::scale_colour_manual(values = COL_CLASS, drop = FALSE) +
+    ggplot2::labs(title = paste0(LET[1], ". Size of the flagged values"),
+                  x = "Observed / expected (log scale)", y = "% of values in class", colour = NULL) +
+    th + ggplot2::guides(colour = ggplot2::guide_legend(nrow = 1))
+
+  lev <- unique(rises$variable)
+  rlab <- stats::setNames(sprintf("%s\n(r = %.2f)", lev, rises$r[match(lev, rises$variable)]), lev)
+  rises$variable <- factor(rises$variable, levels = lev)
+  pB <- ggplot2::ggplot(rises, ggplot2::aes(variable, pct, fill = class)) +
+    ggplot2::geom_col(position = ggplot2::position_dodge(width = 0.8), width = 0.75) +
+    ggplot2::geom_text(ggplot2::aes(label = sprintf("%.0f", pct)),
+                       position = ggplot2::position_dodge(width = 0.8), vjust = -0.4, size = 2.7) +
+    ggplot2::scale_x_discrete(labels = rlab) +
+    ggplot2::scale_y_continuous(limits = c(0, 108), breaks = seq(0, 100, 25), expand = c(0, 0)) +
+    ggplot2::scale_fill_manual(values = COL_CLASS, guide = "none") +
+    ggplot2::labs(title = paste0(LET[2], ". Report variables rising in the same month"),
+                  x = "r = median correlation with N1 in months not flagged",
+                  y = "% of flagged values") + th
+
+  impact$label <- factor(impact$label, levels = impact$label)
+  pC <- ggplot2::ggplot(impact, ggplot2::aes(label, pct_n1)) +
+    ggplot2::geom_col(fill = COL_CLASS[["Isolated"]], width = 0.65) +
+    ggplot2::geom_text(ggplot2::aes(label = sprintf("%.2f%%\n(%s values)", pct_n1,
+                                                    format(n, big.mark = ",", trim = TRUE))),
+                       vjust = -0.25, size = 2.8, lineheight = 0.9) +
+    ggplot2::scale_y_continuous(limits = c(0, max(impact$pct_n1) * 1.35), expand = c(0, 0)) +
+    ggplot2::labs(title = paste0(LET[3], ". Change in the national N1 total if isolated values were replaced by their expected value"),
+                  x = NULL, y = "% of national N1") + th
+
+  (pA | pB) / pC + patchwork::plot_layout(heights = c(1.15, 1), guides = "collect") &
+    ggplot2::theme(legend.position = "top")
+}
+
+ratios <- flags %>% transmute(class = as.character(class), ratio = ratio_N1)
+rises <- bind_rows(lapply(list(c("Treatments", "rise_TR"), c("Tests", "rise_TE"),
+                               c("Outpatient\nconsultations", "rise_OPD")), function(v) {
+  flags %>% filter(if (v[2] == "rise_OPD") has_OPD else TRUE) %>%
+    group_by(class) %>% summarise(pct = 100 * mean(.data[[v[2]]]), .groups = "drop") %>%
+    mutate(class = as.character(class), variable = v[1])
+})) %>% mutate(r = normal_correlation$median[match(sub("\n", " ", variable), normal_correlation$variable)])
+impact <- tibble(
+  label = c("All isolated values", paste0("\u2265 ", c(3, 5, 10), "\u00d7 expected"), "Probable recording\nerrors"),
+  n     = c(nrow(iso), sapply(c(3, 5, 10), function(u) sum(iso$ratio_N1 >= u)), nrow(errs)),
+  pct_n1 = c(pct_n1(iso$excess), sapply(c(3, 5, 10), function(u) pct_n1(iso$excess[iso$ratio_N1 >= u])),
+             pct_n1(errs$excess_total)))
+fig_s6_anom <- plot_figure_s6(ratios, rises, impact)
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_6_Anomaly_Screening.png"), fig_s6_anom, width = 8, height = 7, dpi = 300, bg = "white")
+ggsave(file.path(DIR_FIG, "Supplementary_Fig_6_Anomaly_Screening.pdf"), fig_s6_anom, width = 8, height = 7, bg = "white")
+fig_s6_anom
+```
+
+---
+
+### Verification list for the districts
+
+Every flagged value, sorted by priority: 1 = isolated value with a pattern of
+probable recording error (check first), 2 = other isolated values,
+3 = corroborated values (probably genuine increases; listed for completeness).
+
+```{r anomaly-verification-list}
+reason <- function(d) {
+  why <- apply(cbind(ifelse(d$err_no_rise, "no rise in tests, treatments or consultations", NA),
+                     ifelse(d$err_other_age, "other age group low or not observed (wrong age group?)", NA),
+                     ifelse(d$err_tr_below_c, "treatments < half of confirmed cases", NA)), 1,
+               function(x) paste(stats::na.omit(x), collapse = "; "))
+  isolated <- d$class == CLASSES[1]
+  cls <- tolower(as.character(d$class))
+  ifelse(isolated, ifelse(why == "", "isolated; report variables rise with it", why),
+         ifelse(why == "", cls, paste0(cls, "; ", why)))
+}
+verification <- flags %>%
+  mutate(priority = ifelse(probable_error, 1L, ifelse(class == CLASSES[1], 2L, 3L)),
+         reason = reason(.)) %>%
+  arrange(priority, desc(excess)) %>%
+  transmute(priority, reason, province = prov, district = dist, facility = us, age_group = edad,
+            month = format(fecha, "%Y-%m"), C, NC, TE, TR, consultations = OPD,
+            treatments_limited_to_TE_NC = tr_limited,
+            N1 = round(N1, 1), expected_N1 = round(exp_N1, 1), ratio = round(ratio_N1, 1),
+            cases_above_expected = round(excess, 1), z = round(z_N1, 2),
+            ratio_tests = round(ratio_TE, 1), ratio_treatments = round(ratio_TR, 1),
+            ratio_consultations = round(ratio_OPD, 1),
+            z_tests = round(z_TE, 2), z_treatments = round(z_TR, 2), z_consultations = round(z_OPD, 2),
+            other_age_group = other_age_status, z_other_age_group = round(z_other_age, 2),
+            z_district = round(z_district, 2), facilities_district = n_fac_district,
+            class = as.character(class), report_pattern = as.character(pattern))
+readme <- tibble(
+  `Português` = c(
+    "Lista de valores mensais de casos de malária (N1) invulgarmente altos, por unidade sanitária, faixa etária e mês. Nenhum valor foi alterado: a lista serve para verificar no livro de registo da unidade.",
+    "Prioridade 1: valor isolado com sinal de provável erro de registo (ver 'reason'). Verificar primeiro.",
+    "Prioridade 2: valor isolado (nem o distrito nem a outra faixa etária sobem), mas os testes, tratamentos ou consultas sobem com ele: provavelmente um aumento real.",
+    "Prioridade 3: valor acompanhado pelo distrito ou pela outra faixa etária: provavelmente um aumento real.",
+    "expected_N1: valor esperado para esse mês (nível do ano x padrão sazonal da própria unidade e faixa etária). ratio = N1 / esperado. z > 3,5 = invulgarmente alto para essa série.",
+    "other_age_group: o que aconteceu na outra faixa etária da mesma unidade nesse mês. 'Falls' ou 'Interpolated' sugerem casos registados na faixa etária errada.",
+    "Como verificar: comparar C, NC, TE e TR com o livro de registo do mês e faixa etária indicados; se houver erro, corrigir no DHIS2."),
+  English = c(
+    "List of unusually high monthly malaria case values (N1) by health facility, age group and month. No value was changed: the list is meant for verification against the facility register.",
+    "Priority 1: isolated value with a pattern of probable recording error (see 'reason'). Check first.",
+    "Priority 2: isolated value (neither the district nor the other age group rises), but tests, treatments or consultations rise with it: probably a genuine increase.",
+    "Priority 3: value corroborated by the district or by the other age group: probably a genuine increase.",
+    "expected_N1: expected value for that month (year level x seasonal pattern of the same facility and age group). ratio = N1 / expected. z > 3.5 = unusually high for that series.",
+    "other_age_group: what happened in the other age group of the same facility that month. 'Falls' or 'Interpolated' suggest cases recorded under the wrong age group.",
+    "How to check: compare C, NC, TE and TR with the register for the month and age group shown; if there is an error, correct it in DHIS2."))
+write_xlsx(list(readme = readme, list = verification),
+           file.path(DIR_ANOM, "Anomalous_values_verification_list.xlsx"))
+knitr::kable(count(verification, priority, name = "values"))
+```
+
+---
+
+## Long format shared by the sections below
+
+One row per facility, month and age group, with the variables the zero test,
+the C > TE summary and the completeness comparison need. Built on the full
+series (including the months after `MAX_ANO`), because the zero test and the
+gap detection of 01 look at neighbouring months; each section restricts its
+result to the study period.
+
+```{r long-format}
+mes_fecha <- function(x) {
+  if (inherits(x, "POSIXt")) x <- format(x, "%Y-%m-01")   # keep the month of the stored time zone
+  as.Date(format(as.Date(x), "%Y-%m-01"))
+}
+lgl0 <- function(x) dplyr::coalesce(as.logical(x), FALSE)
+
+df_largo <- bind_rows(lapply(c("m", "M"), function(s) tibble::tibble(
+  Provincia = df_n3$Provincia, Distrito = df_n3$Distrito, US = df_n3$US,
+  Fecha  = mes_fecha(df_n3$Fecha), edad = ifelse(s == "m", "<5", "5+"),
+  C  = as.numeric(df_n3[[paste0("C", s)]]),  NC = as.numeric(df_n3[[paste0("NC", s)]]),
+  TE = as.numeric(df_n3[[paste0("TE", s)]]), TR = as.numeric(df_n3[[paste0("TR", s)]]),
+  N1 = dplyr::coalesce(as.numeric(df_n3[[paste0("N1", s)]]), 0),   # as process_statistics()
+  N2 = as.numeric(df_n3[[paste0("N2", s)]]), N3 = as.numeric(df_n3[[paste0("N3", s)]]),
+  k_nb   = as.numeric(df_n3[[paste0("k_nb_", s)]]),
+  fixed  = lgl0(df_n3[[paste0("Fixed_", s)]]),
+  struct = lgl0(df_n3[[paste0("inactive_structural_", s)]]),
+  fuera  = lgl0(df_n3[[paste0("fuera_operacion_", s)]]),
+  c_te   = lgl0(df_n3[[paste0("violacion_", s)]]),
+  C_descartado = dplyr::coalesce(as.numeric(df_n3[[paste0("C_descartado_", s)]]), 0),
+  # Outpatient consultations of the same MAL form (Supplementary Table 6:
+  # a consultation recorded means the form was submitted). NA if absent.
+  OPD = if (paste0("OPD", s) %in% names(df_n3)) as.numeric(df_n3[[paste0("OPD", s)]]) else NA_real_))) %>%
+  mutate(Ano = as.integer(format(Fecha, "%Y")), Mes = as.integer(format(Fecha, "%m")),
+         serie  = paste(Provincia, Distrito, US, edad, sep = " | "),
+         activo = !struct & !fuera) %>%
+  arrange(serie, Fecha)
+
+cat("Facility-month-age rows:", format(nrow(df_largo), big.mark = ","), "\n")
+```
+
+---
+
+## Results (Cumulative impact of the correction stages) — Month-records with confirmed cases above tests (C > TE)
+
+Month-records in which confirmed cases exceeded the number tested have all
+their variables set to zero in 01 (Methods (Data cleaning and logical consistency checks)), so they become zero-reporting
+months and go through gap detection and the zero test like any other. This
+section counts them and says where they end up: outside operation (edges),
+interpolated in Stage 2, retained as zeros, or inside a structural gap. It also
+counts the structural-gap months that exist only because of this rule, by
+re-detecting the internal runs of four or more zero-reporting months as if
+these months had kept their reported values (they had C > 0, so they would not
+have been zero-reporting months). Every number quoted in Results (Cumulative impact of the
+correction stages) about C > TE comes from `Numbers_C_greater_than_TE.xlsx`.
+
+```{r c-greater-te}
+rachas_estructurales <- function(cero, umbral = 4) {
+  r <- rle(cero); fin <- cumsum(r$lengths); ini <- fin - r$lengths + 1
+  out <- logical(length(cero))
+  for (i in which(r$values & r$lengths >= umbral & ini > 1 & fin < length(cero)))
+    out[ini[i]:fin[i]] <- TRUE
+  out
+}
+
+cte <- df_largo %>%
+  mutate(cero = (C == 0 & NC == 0 & TE == 0 & TR == 0) & !c_te) %>%
+  group_by(serie) %>%
+  mutate(estructural_sin_regla = rachas_estructurales(cero)) %>%   # full series, as in 01
+  ungroup() %>%
+  filter(Ano <= MAX_ANO)
+
+resumen_cte <- function(d) tibble::tibble(
+  `Month-records C > TE (n)`               = sum(d$c_te),
+  `% of active month-records`              = round(100 * sum(d$c_te & !d$fuera) / sum(!d$fuera), 2),
+  `Confirmed cases discarded`              = round(sum(d$C_descartado)),
+  `% of reported confirmed cases`               = round(100 * sum(d$C_descartado) /
+                                                     (sum(d$C, na.rm = TRUE) + sum(d$C_descartado)), 3),
+  `Edge (non-operation) (n)`               = sum(d$c_te & d$fuera),
+  `Short gap, interpolated in N2 (n)`      = sum(d$c_te & d$fixed),
+  `Short gap, zero retained (n)`           = sum(d$c_te & !d$fixed & !d$struct & !d$fuera),
+  `Inside a structural gap (n)`            = sum(d$c_te & d$struct),
+  `% interpolated in N2`                   = round(100 * sum(d$c_te & d$fixed) / sum(d$c_te), 1),
+  `Structural-gap months (n)`              = sum(d$struct),
+  `Structural months only because of the rule (n)` = sum(d$struct & !d$estructural_sin_regla),
+  `N3 cases imputed in C > TE months`      = round(sum(d$N3[d$c_te & d$struct], na.rm = TRUE)),
+  # what N2 rebuilds in the zeroed records it interpolates
+  `N2 cases added in C > TE records`       = round(sum((d$N2 - d$N1)[d$c_te & d$fixed], na.rm = TRUE)))
+
+tabla_cte <- bind_rows(
+  resumen_cte(filter(cte, edad == "<5")) %>% mutate(`Age group` = "<5", .before = 1),
+  resumen_cte(filter(cte, edad == "5+")) %>% mutate(`Age group` = "5+", .before = 1),
+  resumen_cte(cte) %>% mutate(`Age group` = "Both", .before = 1))
+
+# The rule by year: violations were concentrated in the early years, so part of
+# the trend in cleaned cases may be a cleaning effect. Cleaned cases are, as
+# everywhere in the paper, C + NC after the rule, all facility-months.
+cte_anual <- cte %>%
+  group_by(Ano) %>%
+  summarise(`Month-records C > TE (n)`            = sum(c_te),
+            `Cleaned cases (C + NC, after the rule)`  = round(sum(C + NC, na.rm = TRUE)),
+            `Confirmed cases discarded`           = round(sum(C_descartado)),
+            `Discarded as % of cleaned cases`         = round(100 * sum(C_descartado) /
+                                                            sum(C + NC, na.rm = TRUE), 3),
+            `N2 cases added in C > TE records`    = round(sum((N2 - N1)[c_te & fixed], na.rm = TRUE)),
+            .groups = "drop")
+a0 <- cte_anual %>% filter(Ano == min(Ano)); a1 <- cte_anual %>% filter(Ano == max(Ano))
+cambio <- function(x0, x1) round(100 * (x1 / x0 - 1), 2)
+cte_clave <- tibble::tribble(
+  ~indicator, ~value,
+  sprintf("Change in cleaned cases %d-%d (%%)", a0$Ano, a1$Ano),
+    cambio(a0$`Cleaned cases (C + NC, after the rule)`, a1$`Cleaned cases (C + NC, after the rule)`),
+  sprintf("Same, with the discarded confirmed cases added back (%%)"),
+    cambio(a0$`Cleaned cases (C + NC, after the rule)` + a0$`Confirmed cases discarded`,
+           a1$`Cleaned cases (C + NC, after the rule)` + a1$`Confirmed cases discarded`),
+  "N2 cases added in C > TE records, study period",
+    sum(cte_anual$`N2 cases added in C > TE records`),
+  "Share of all N2 cases added (%)",
+    round(100 * sum(cte_anual$`N2 cases added in C > TE records`) /
+            sum((cte$N2 - cte$N1)[cte$fixed], na.rm = TRUE), 1))
+
+# Reported against filled, record by record: in the C > TE records that Stage 2
+# interpolated or Stage 3 reconstructed, the confirmed cases originally reported
+# (C_descartado; the 0.3% of clinical cases discarded with them are not stored
+# per record) against the value the corrected series gives the month (N3, which
+# equals N2 where Stage 2 filled it). Neither is a known truth: the filled value
+# is what the facility's own neighbouring months (or its district) imply, so a
+# ratio well below 1 means the reported value was out of line with them.
+rel <- cte %>%
+  filter(c_te, !fuera, fixed | (struct & !is.na(N3))) %>%
+  transmute(edad, Ano, reported = C_descartado, filled = N3,
+            stage = ifelse(fixed, "Stage 2", "Stage 3"))
+resumen_rel <- function(d) tibble::tibble(
+  `Records filled (n)`                    = nrow(d),
+  `Confirmed cases reported`              = round(sum(d$reported)),
+  `Cases filled`                          = round(sum(d$filled)),
+  `Filled / reported, total`              = round(sum(d$filled) / sum(d$reported), 3),
+  `Filled / reported, median per record`  = round(stats::median(d$filled / pmax(d$reported, 1)), 3),
+  `Records filled below reported (%)`     = round(100 * mean(d$filled < d$reported), 1),
+  `Spearman rho, reported vs filled`      = round(suppressWarnings(
+                                              stats::cor(d$reported, d$filled, method = "spearman")), 3))
+tabla_rel <- bind_rows(
+  resumen_rel(filter(rel, edad == "<5")) %>% mutate(`Age group` = "<5", .before = 1),
+  resumen_rel(filter(rel, edad == "5+")) %>% mutate(`Age group` = "5+", .before = 1),
+  resumen_rel(rel) %>% mutate(`Age group` = "Both", .before = 1))
+
+write_xlsx(list(by_age = tabla_cte, by_year = cte_anual, key_numbers = cte_clave,
+                reported_vs_filled = tabla_rel),
+           file.path(DIR_TAB, "Numbers_C_greater_than_TE.xlsx"))
+print(as.data.frame(tabla_rel))
+print(as.data.frame(t(tabla_cte)))
+print(as.data.frame(cte_anual))
+print(as.data.frame(cte_clave))
+```
+
+---
+
+## Results (Cumulative impact of the correction stages) — C > TE records kept, with TE = C (sensitivity)
+
+The paper sets every variable of a
+month-record with confirmed cases above those tested (C > TE) to zero (01,
+section 2c). The alternative is that the tests were under-recorded, for
+example tests done at service points or by community health workers that do
+not reach TE, and that the confirmed cases are real. This section keeps those
+records with their reported values and TE = C. The positivity is then 1, so
+the N1 formula of 01 gives C + NC (the treatment cap, TE + NC, becomes C + NC
+as well), and the record is no longer a zero-reporting month, so Stage 2 and
+Stage 3 leave it as it is. The reported values come from the file 01 starts
+from (`df_final_actualizada.xlsx`, written by 00), matched on province,
+district, facility, month and age group; the check below says how many records
+matched and whether their C agrees with `C_descartado`. First-order only: the
+kept records would also change the neighbours of the zero test and the 25
+structural gap-months that exist only because of the rule (counted above, not quoted in the paper); those
+knock-on effects are not recomputed. Written to
+`Numbers_Sensitivity_C_greater_than_TE_kept.xlsx`.
+
+```{r c-greater-te-kept}
+orig <- leer(file.path(ruta_salida, "df_final_actualizada.xlsx"),
+             "Sensitivity: C > TE records kept with TE = C (reported values)")
+orig_largo <- bind_rows(lapply(c("m", "M"), function(s) tibble::tibble(
+  Provincia = orig$Provincia, Distrito = orig$Distrito, US = orig$US,
+  Fecha = mes_fecha(orig$Fecha), edad = ifelse(s == "m", "<5", "5+"),
+  C0  = as.numeric(orig[[paste0("C",  s)]]),
+  NC0 = as.numeric(orig[[paste0("NC", s)]]))))
+n_rep <- orig_largo %>% count(Provincia, Distrito, US, Fecha, edad) %>% filter(n > 1) %>% nrow()
+if (n_rep) cat("Note:", n_rep, "repeated keys in df_final_actualizada; the first row is used\n")
+orig_largo <- orig_largo %>% distinct(Provincia, Distrito, US, Fecha, edad, .keep_all = TRUE)
+rm(orig)
+
+viol <- cte %>%
+  filter(c_te) %>%
+  left_join(orig_largo, by = c("Provincia", "Distrito", "US", "Fecha", "edad")) %>%
+  mutate(C_kept  = dplyr::coalesce(C0, C_descartado),
+         NC_kept = dplyr::coalesce(NC0, 0),
+         N1_alt  = C_kept + NC_kept,              # TE = C: positivity 1
+         N3_main  = dplyr::coalesce(N3, N2, N1, 0))   # what these records add in the main analysis
+n_sin   <- sum(is.na(viol$C0))
+n_c_dif <- sum(!is.na(viol$C0) & abs(viol$C0 - viol$C_descartado) > 0.5)
+cat("C > TE records, study period:", nrow(viol),
+    "| no match in df_final_actualizada:", n_sin,
+    "| matched, but C differs from C_descartado:", n_c_dif, "\n")
+if (n_sin + n_c_dif > 0.01 * nrow(viol))
+  warning("More than 1% of the C > TE records did not match their reported values: ",
+          "check the keys before quoting this section.", call. = FALSE)
+
+tot_anual <- cte %>%
+  group_by(Ano) %>%
+  summarise(raw = sum(dplyr::coalesce(C, 0) + dplyr::coalesce(NC, 0)),
+            N3  = sum(dplyr::coalesce(N3, N2, N1, 0)), .groups = "drop")
+cat("National N3 from the records:", format(round(sum(tot_anual$N3)), big.mark = ","),
+    "| data of Fig. 3b:", format(round(sum(df_nat_t$N3_Cases, na.rm = TRUE)), big.mark = ","), "\n")
+alt_anual <- viol %>%
+  group_by(Ano) %>%
+  summarise(records = n(), C_kept = sum(C_kept), NC_kept = sum(NC_kept),
+            N1_alt = sum(N1_alt), N3_main = sum(N3_main), .groups = "drop")
+sens_cte <- tot_anual %>%
+  left_join(alt_anual, by = "Ano") %>%
+  mutate(across(c(records, C_kept, NC_kept, N1_alt, N3_main), ~ dplyr::coalesce(.x, 0)),
+         raw_alt = raw + N1_alt,
+         N3_alt  = N3 - N3_main + N1_alt,
+         `N3 change (%)` = round(100 * (N3_alt / N3 - 1), 2),
+         `Correction over cleaned, main (%)` = round(100 * (N3 / raw - 1), 2),
+         `Correction over cleaned, alternative (%)` = round(100 * (N3_alt / raw_alt - 1), 2))
+
+s0 <- sens_cte %>% filter(Ano == min(Ano)); s1 <- sens_cte %>% filter(Ano == max(Ano))
+ch <- function(x0, x1) round(100 * (x1 / x0 - 1), 2)
+sens_clave <- tibble::tribble(
+  ~indicator, ~value,
+  "C > TE records (study period)",                        nrow(viol),
+  "Records without a match in df_final_actualizada",      n_sin,
+  "Confirmed cases kept",                                 round(sum(viol$C_kept)),
+  "Clinical (NC) cases kept",                             round(sum(viol$NC_kept)),
+  "Cases these records add in the main analysis (N3)",    round(sum(viol$N3_main)),
+  "Cases they add if kept (C + NC)",                      round(sum(viol$N1_alt)),
+  "National N3, main",                                    round(sum(sens_cte$N3)),
+  "National N3, alternative",                             round(sum(sens_cte$N3_alt)),
+  "National N3 change (%)",                               round(100 * (sum(sens_cte$N3_alt) / sum(sens_cte$N3) - 1), 2),
+  "Correction over cleaned 2017-2025, main (%)",              round(100 * (sum(sens_cte$N3) / sum(sens_cte$raw) - 1), 2),
+  "Correction over cleaned 2017-2025, alternative (%)",       round(100 * (sum(sens_cte$N3_alt) / sum(sens_cte$raw_alt) - 1), 2),
+  sprintf("Change in N3 cases %d-%d, main (%%)", s0$Ano, s1$Ano),        ch(s0$N3, s1$N3),
+  sprintf("Change in N3 cases %d-%d, alternative (%%)", s0$Ano, s1$Ano), ch(s0$N3_alt, s1$N3_alt),
+  sprintf("Change in cleaned cases %d-%d, main (%%)", s0$Ano, s1$Ano),       ch(s0$raw, s1$raw),
+  sprintf("Change in cleaned cases %d-%d, alternative (%%)", s0$Ano, s1$Ano), ch(s0$raw_alt, s1$raw_alt))
+
+write_xlsx(list(key_numbers = sens_clave, by_year = sens_cte),
+           file.path(DIR_TAB, "Numbers_Sensitivity_C_greater_than_TE_kept.xlsx"))
+print(as.data.frame(sens_clave))
+print(as.data.frame(sens_cte %>% dplyr::select(Ano, records, raw, raw_alt, N3, N3_alt, `N3 change (%)`)))
+```
+
+---
+
+## Results (Cumulative impact of the correction stages) — Peaks of the national correction (Fig. 3b)
+
+The monthly national correction of Fig. 3b peaks in August 2017, April 2019,
+December 2021 and January 2025 (`MESES_PICO`). This section says where each comes from: the
+correction stage (N1, N2 or N3), the provinces and districts, and whether the
+month had more interpolated or zero-reporting records, or fewer cleaned cases,
+than the same calendar month of the other years (median). Besides these four
+months, it lists every month above the median plus three
+(scaled) median absolute deviations of the series, the rule 03b uses for the
+national structural-gap peaks. It describes; it does not test. The national
+series is rebuilt from the facility-month records and checked against the data
+of Fig. 3b. Written to `Numbers_Results_Peaks_National_Correction.xlsx`.
+
+```{r correction-peaks}
+MESES_PICO <- as.Date(c("2017-08-01", "2019-04-01", "2021-12-01", "2025-01-01"))
+
+etapas <- cte %>%
+  mutate(raw  = dplyr::coalesce(C, 0) + dplyr::coalesce(NC, 0),
+         n2   = dplyr::coalesce(N2, N1),
+         n3   = dplyr::coalesce(N3, n2),
+         a_N1 = N1 - raw, a_N2 = n2 - N1, a_N3 = n3 - n2,
+         cero_activo = activo & dplyr::coalesce(C, 0) == 0 & dplyr::coalesce(NC, 0) == 0 &
+                       dplyr::coalesce(TE, 0) == 0 & dplyr::coalesce(TR, 0) == 0)
+
+resumir_etapas <- function(d) d %>%
+  summarise(raw = sum(raw), added_N1 = sum(a_N1), added_N2 = sum(a_N2), added_N3 = sum(a_N3),
+            records_interpolated_N2  = sum(fixed),
+            records_reconstructed_N3 = sum(struct & !is.na(N3)),
+            records_zero_active      = sum(cero_activo),
+            records_active           = sum(activo), .groups = "drop") %>%
+  mutate(added_total = added_N1 + added_N2 + added_N3,
+         pct_correction = round(100 * added_total / raw, 2))
+
+mensual_pc <- etapas %>% group_by(Fecha) %>% resumir_etapas()
+chk <- mensual_pc %>%
+  inner_join(df_nat_t %>% transmute(Fecha = mes_fecha(Fecha), pct_fig = Pct_Change_Cases_Nat), by = "Fecha")
+cat("Check against Fig. 3b: largest monthly difference",
+    round(max(abs(chk$pct_correction - chk$pct_fig), na.rm = TRUE), 2), "percentage points\n")
+
+umbral_pico <- median(mensual_pc$pct_correction) + 3 * mad(mensual_pc$pct_correction)
+mensual_pc <- mensual_pc %>%
+  mutate(selected_month = Fecha %in% MESES_PICO,
+         above_threshold    = pct_correction > umbral_pico)
+picos <- mensual_pc$Fecha[mensual_pc$selected_month | mensual_pc$above_threshold]
+cat(sprintf("Threshold %.2f%%; months analysed: %s\n", umbral_pico,
+            paste(format(picos, "%Y-%m"), collapse = ", ")))
+
+comparar_mes <- function(nivel, claves) {
+  d <- etapas %>% group_by(across(all_of(c(claves, "Fecha")))) %>% resumir_etapas() %>%
+    mutate(Mes = as.integer(format(Fecha, "%m")))
+  bind_rows(lapply(picos, function(f) {
+    mes <- as.integer(format(f, "%m"))
+    tipico <- d %>% filter(Mes == mes, Fecha != f) %>%
+      group_by(across(all_of(claves))) %>%
+      summarise(typical_raw = median(raw), typical_added = median(added_total),
+                typical_interpolated_N2 = median(records_interpolated_N2),
+                typical_zero_active = median(records_zero_active), .groups = "drop")
+    d %>% filter(Fecha == f) %>%
+      left_join(tipico, by = claves) %>%
+      mutate(month = format(f, "%Y-%m"), level = nivel,
+             excess_added = added_total - dplyr::coalesce(typical_added, 0),
+             share_of_month_added = round(100 * added_total / sum(added_total), 1)) %>%
+      arrange(desc(excess_added))
+  }))
+}
+por_prov_pc <- comparar_mes("province", "Provincia")
+por_dist_pc <- comparar_mes("district", c("Provincia", "Distrito")) %>%
+  group_by(month) %>% slice_head(n = 10) %>% ungroup()
+
+clave_pc <- bind_rows(lapply(picos, function(f) {
+  mes <- as.integer(format(f, "%m"))
+  e <- mensual_pc %>% filter(Fecha == f)
+  o <- mensual_pc %>% filter(as.integer(format(Fecha, "%m")) == mes, Fecha != f)
+  pp <- por_prov_pc %>% filter(month == format(f, "%Y-%m"))
+  exceso <- e$added_total - median(o$added_total)
+  tibble::tibble(
+    month = format(f, "%Y-%m"), selected_month = e$selected_month,
+    pct_correction = e$pct_correction, typical_pct_same_month = round(median(o$pct_correction), 2),
+    raw = round(e$raw), typical_raw = round(median(o$raw)),
+    excess_added = round(exceso),
+    excess_from_N1 = round(e$added_N1 - median(o$added_N1)),
+    excess_from_N2 = round(e$added_N2 - median(o$added_N2)),
+    excess_from_N3 = round(e$added_N3 - median(o$added_N3)),
+    interpolated_N2 = e$records_interpolated_N2, typical_interpolated_N2 = median(o$records_interpolated_N2),
+    zero_active = e$records_zero_active, typical_zero_active = median(o$records_zero_active),
+    top_province = pp$Provincia[1],
+    top_province_share_of_excess = round(100 * pp$excess_added[1] / exceso, 1),
+    second_province = pp$Provincia[2],
+    second_province_share_of_excess = round(100 * pp$excess_added[2] / exceso, 1))
+}))
+
+write_xlsx(list(key = clave_pc, monthly = mensual_pc, by_province = por_prov_pc, by_district = por_dist_pc),
+           file.path(DIR_TAB, "Numbers_Results_Peaks_National_Correction.xlsx"))
+print(as.data.frame(clave_pc))
+print(as.data.frame(por_dist_pc %>%
+  dplyr::select(month, Provincia, Distrito, raw, typical_raw, added_total, typical_added,
+                records_interpolated_N2, typical_interpolated_N2, records_zero_active, typical_zero_active)))
+```
+
+
+---
+
+## Other counts quoted in the Results text
+
+Counts quoted in the text that no other table gives, computed from the same
+panel as everything else: the facilities
+with valid coordinates (Results (Data completeness)); the structural gaps left unfilled because
+they contain months of whole-district silence, and the reasons for the other
+unfilled gap-months (Results (Classification of facility-month observations)); the outpatient consultations recorded in
+months with malaria data, in short zero-reporting months and in structural gaps
+(Results (Validation and anomaly screening)); and the districts where N3 adds its cases (Results (Cumulative impact of the correction stages)).
+Everything covers the study period (`MAX_ANO`) and counts facility-month-age
+records unless it says otherwise. Written to
+`Numbers_Results_Text_Counts.xlsx`.
+
+```{r text-counts}
+num <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+col_n3 <- function(n, def) if (n %in% names(df_n3)) df_n3[[n]] else rep(def, nrow(df_n3))
+
+# -- Results (Data completeness): facilities with valid coordinates ---------------------------
+# Same rule as 02 (Section F): a facility has coordinates when
+# GPS_data.xlsx gives it a latitude and a longitude (00 blanks the invalid ones).
+us_panel <- df_n3 %>% dplyr::distinct(Provincia, Distrito, US)
+gps_us <- leer(file.path(ruta_salida, "GPS_data.xlsx"),
+               "Results (Data completeness) (facilities with coordinates)") %>%
+  dplyr::transmute(Provincia, Distrito, US,
+                   Latitude  = suppressWarnings(as.numeric(Latitude)),
+                   Longitude = suppressWarnings(as.numeric(Longitude))) %>%
+  dplyr::filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  dplyr::distinct(Provincia, Distrito, US)
+n_us     <- nrow(us_panel)
+n_us_gps <- nrow(dplyr::semi_join(us_panel, gps_us, by = c("Provincia", "Distrito", "US")))
+facilities_txt <- tibble::tibble(
+  indicator = c("Facilities retained (panel)", "  with valid coordinates",
+                "  with valid coordinates (%)"),
+  value = c(num(n_us), num(n_us_gps), num(round(100 * n_us_gps / n_us, 1))))
+
+# -- Results (Classification of facility-month observations): structural gaps and whole-district silence -------------------
+# A gap is a run of consecutive structural months of one facility and age
+# group (edges excluded); a gap that contains a month of whole-district silence
+# is left entirely unfilled (03). Runs are built on the whole series, so a gap
+# crossing into 2026 keeps its identity; only its months up to MAX_ANO count.
+pan <- dplyr::bind_rows(lapply(c("m", "M"), function(s) tibble::tibble(
+  Provincia = df_n3$Provincia, Distrito = df_n3$Distrito, US = df_n3$US,
+  Fecha  = mes_fecha(df_n3$Fecha), edad = ifelse(s == "m", "<5", "5+"),
+  C   = as.numeric(col_n3(paste0("C", s), NA)),  NC = as.numeric(col_n3(paste0("NC", s), NA)),
+  TE  = as.numeric(col_n3(paste0("TE", s), NA)), TR = as.numeric(col_n3(paste0("TR", s), NA)),
+  OPD = suppressWarnings(as.numeric(col_n3(paste0("OPD", s), NA))),
+  N3  = as.numeric(col_n3(paste0("N3", s), NA)),
+  struct = lgl0(col_n3(paste0("inactive_structural_", s), FALSE)),
+  fuera  = lgl0(col_n3(paste0("fuera_operacion_", s), FALSE)),
+  imput  = lgl0(col_n3(paste0("gap_imputed_", s), FALSE)),
+  silent = lgl0(col_n3(paste0("district_silent_", s), FALSE)),
+  fixed  = lgl0(col_n3(paste0("Fixed_", s), FALSE)),             # interpolated in Stage 2
+  razon  = as.character(col_n3(paste0("gap_fail_", s), NA)),
+  c_te   = lgl0(col_n3(paste0("violacion_", s), FALSE))))) %>%   # C > TE, set to zero in 01
+  dplyr::mutate(Ano = as.integer(format(Fecha, "%Y")),
+                sin_actividad = dplyr::coalesce(C, 0) == 0 & dplyr::coalesce(NC, 0) == 0 &
+                  dplyr::coalesce(TE, 0) == 0 & dplyr::coalesce(TR, 0) == 0) %>%
+  dplyr::arrange(Provincia, Distrito, US, edad, Fecha) %>%
+  dplyr::group_by(Provincia, Distrito, US, edad) %>%
+  dplyr::mutate(hueco = struct & !fuera,
+                run   = cumsum(hueco & !dplyr::lag(hueco, default = FALSE))) %>%
+  dplyr::ungroup()
+
+huecos <- pan %>% dplyr::filter(hueco) %>%
+  dplyr::group_by(Provincia, Distrito, US, edad, run) %>%
+  dplyr::summarise(meses        = sum(Ano <= MAX_ANO),
+                   reconstruido = sum(imput & Ano <= MAX_ANO),
+                   con_silencio = any(silent), .groups = "drop") %>%
+  dplyr::filter(meses > 0)
+sil <- huecos %>% dplyr::filter(con_silencio)
+estudio <- pan %>% dplyr::filter(Ano <= MAX_ANO)
+otras <- estudio %>% dplyr::filter(hueco, !imput) %>%
+  dplyr::anti_join(sil %>% dplyr::select(Provincia, Distrito, US, edad, run),
+                   by = c("Provincia", "Distrito", "US", "edad", "run")) %>%
+  dplyr::count(reason = dplyr::coalesce(razon, "unknown"), name = "gap_months") %>%
+  dplyr::arrange(dplyr::desc(gap_months)) %>%
+  dplyr::mutate(pct_of_all_gap_months = round(100 * gap_months / sum(huecos$meses), 1))
+total_huecos <- sum(huecos$meses)
+gaps_txt <- tibble::tibble(
+  indicator = c("Structural gaps (runs of 4+ months, facility x age group)",
+                "Structural gap-months", "  reconstructed by N3", "  left unfilled",
+                "Gaps containing months of whole-district silence",
+                "  their gap-months (left unfilled)", "  of which reconstructed (must be 0)",
+                "  % of all structural gap-months", "  provinces",
+                "Other gap-months left unfilled (reasons in sheet unfilled_other_reasons)",
+                "  % of all structural gap-months"),
+  value = c(num(nrow(huecos)), num(total_huecos), num(sum(huecos$reconstruido)),
+            num(total_huecos - sum(huecos$reconstruido)),
+            num(nrow(sil)), num(sum(sil$meses)), num(sum(sil$reconstruido)),
+            num(round(100 * sum(sil$meses) / total_huecos, 1)),
+            paste(sort(unique(sil$Provincia)), collapse = ", "),
+            num(sum(otras$gap_months)),
+            num(round(100 * sum(otras$gap_months) / total_huecos, 1))))
+
+# -- Results (Validation and anomaly screening): outpatient consultations -------------------------------------
+# "Recorded" means a value above 0.
+## The short zero-reporting records exclude the C > TE month-records that 01
+## sets to zero. They had real activity (cases and tests
+## recorded), so almost all have consultations and they would inflate the share;
+## they are counted apart.
+con_malaria <- estudio %>% dplyr::filter(!fuera, !hueco, !sin_actividad)
+cte_cero    <- estudio %>% dplyr::filter(!fuera, !hueco, sin_actividad, c_te)
+cero_corto  <- estudio %>% dplyr::filter(!fuera, !hueco, sin_actividad, !c_te)
+# The same short zeros split by the decision of the plausibility test, which
+# never sees consultations: consultations are an independent check of whether
+# the form was submitted (a zero the test keeps should come with a submitted
+# form more often than a zero it interpolates).
+cero_retenido <- cero_corto %>% dplyr::filter(!fixed)
+cero_interp   <- cero_corto %>% dplyr::filter(fixed)
+en_hueco    <- estudio %>% dplyr::filter(hueco)
+# Months in structural gaps split by what N3 did with them, as in the
+# structural_gaps sheet: reconstructed, left unfilled because the gap contains
+# months of whole-district silence, or left unfilled for another reason.
+# A consultation recorded shows the facility was working that month; its
+# absence does not tell a closed facility from one that sent no form.
+en_hueco_k <- en_hueco %>%
+  dplyr::left_join(sil %>% dplyr::transmute(Provincia, Distrito, US, edad, run,
+                                            gap_silencio = TRUE),
+                   by = c("Provincia", "Distrito", "US", "edad", "run")) %>%
+  dplyr::mutate(gap_silencio = dplyr::coalesce(gap_silencio, FALSE))
+hueco_recon <- en_hueco_k %>% dplyr::filter(imput)
+hueco_sil   <- en_hueco_k %>% dplyr::filter(!imput, gap_silencio)
+hueco_otro  <- en_hueco_k %>% dplyr::filter(!imput, !gap_silencio)
+stopifnot(nrow(hueco_recon) + nrow(hueco_sil) + nrow(hueco_otro) == nrow(en_hueco))
+pct_opd <- function(d) round(100 * mean(!is.na(d$OPD) & d$OPD > 0), 1)
+opd_txt <- tibble::tibble(
+  indicator = c("Records with malaria data (C, NC, TE or TR > 0), in operation",
+                "  with consultations recorded (%)",
+                "Short zero-reporting records (all four 0; outside structural gaps and edges; C > TE records excluded)",
+                "  with consultations recorded (%)",
+                "  retained as zeros by the plausibility test",
+                "    with consultations recorded (%)",
+                "  interpolated in Stage 2",
+                "    with consultations recorded (%)",
+                "C > TE records set to zero by 01 (outside structural gaps and edges; not in the line above)",
+                "  with consultations recorded (%)",
+                "Records in structural gaps", "  with consultations recorded (%)",
+                "  reconstructed by N3", "    with consultations recorded (%)",
+                "  left unfilled: whole-district silence", "    with consultations recorded (%)",
+                "  left unfilled: other reasons", "    with consultations recorded (%)"),
+  value = c(num(nrow(con_malaria)), num(pct_opd(con_malaria)), num(nrow(cero_corto)),
+            num(pct_opd(cero_corto)),
+            num(nrow(cero_retenido)), num(pct_opd(cero_retenido)),
+            num(nrow(cero_interp)), num(pct_opd(cero_interp)),
+            num(nrow(cte_cero)), num(pct_opd(cte_cero)),
+            num(nrow(en_hueco)), num(pct_opd(en_hueco)),
+            num(nrow(hueco_recon)), num(pct_opd(hueco_recon)),
+            num(nrow(hueco_sil)), num(pct_opd(hueco_sil)),
+            num(nrow(hueco_otro)), num(pct_opd(hueco_otro))))
+
+# -- Results (Cumulative impact of the correction stages): where N3 adds its cases --------------------------------------
+# The N3 increment is the imputed value of every reconstructed gap-month (N2 is
+# empty there), so its sum must equal the N3 increment of Fig. 3a / Supplementary Table 1.
+n3_dist <- estudio %>% dplyr::filter(hueco, imput) %>%
+  dplyr::group_by(Provincia, Distrito) %>%
+  dplyr::summarise(N3_added = sum(N3, na.rm = TRUE), .groups = "drop")
+total_n3 <- sum(n3_dist$N3_added)
+n3_prov <- n3_dist %>% dplyr::group_by(Provincia) %>%
+  dplyr::summarise(N3_added = sum(N3_added), .groups = "drop") %>%
+  dplyr::mutate(pct = round(100 * N3_added / total_n3, 1), N3_added = round(N3_added)) %>%
+  dplyr::arrange(dplyr::desc(N3_added))
+n3_dist <- n3_dist %>% dplyr::arrange(dplyr::desc(N3_added)) %>%
+  dplyr::mutate(pct = round(100 * N3_added / total_n3, 1),
+                cum_pct = round(100 * cumsum(N3_added) / total_n3, 1),
+                N3_added = round(N3_added))
+cat("N3 cases added (must equal Fig. 3a and Supplementary Table 1):", num(round(total_n3)), "\n")
+cat("Top 10 districts:", num(round(100 * sum(head(n3_dist$N3_added, 10)) / total_n3, 1)),
+    "% of the N3 increment\n")
+
+print(as.data.frame(facilities_txt))
+print(as.data.frame(gaps_txt))
+print(as.data.frame(otras))
+print(as.data.frame(opd_txt))
+print(as.data.frame(n3_prov))
+print(as.data.frame(head(n3_dist, 12)))
+write_xlsx(list(facilities = facilities_txt, structural_gaps = gaps_txt,
+                unfilled_other_reasons = otras, consultations = opd_txt,
+                n3_by_province = n3_prov, n3_by_district = n3_dist),
+           file.path(DIR_TAB, "Numbers_Results_Text_Counts.xlsx"))
+cat("OK Numbers_Results_Text_Counts.xlsx\n")
+```
+
+---
+
+## Results (Classification of facility-month observations) and Supplementary Note 1 — Sensitivity of the zero test (plausibility test for short zeros)
+
+Not a manuscript table. Results (Classification of facility-month
+observations) and Supplementary Note 1 quote the largest difference in the
+cases added by N2 across specifications ("at most 0.11%"). Supplementary Note 1
+also quotes the change in the cases added by N2 with the window narrowed to ±1
+month ("2.1%") or widened to ±6 months ("less than 0.01%"), next section. The
+same Results section quotes the months evaluated, interpolated and retained. Every one of those numbers is
+in `Numbers_ZeroTest_Sensitivity.xlsx` (sheet `key_numbers`),
+together with the full comparison (sheets `distribution` and `window`).
+
+The zero test of Stage 2 re-run on the same evaluated months (zero-reporting
+months and months with TE = 0, outside structural gaps and edges, as
+`es_candidato_poisson()` in `functions.R`) with other distributional
+assumptions and expected counts. Everything else is as in production: the
+expected count λ is the mean N1 of the ±3 neighbouring months of the same
+facility and age group outside structural gaps and edges, with every
+evaluated zero of the window left out (the last specification keeps them in),
+a zero is rejected when
+P(0) < 0.05, and rejected zeros are filled
+by linear interpolation exactly as in `process_statistics()`. The main row
+therefore reproduces the Stage 2 result (Fixed and N2 in `df_n3`), and the
+script checks it.
+
+Specifications: negative binomial with the facility's own k (main analysis,
+`k_nb_m` / `k_nb_M` from 01); Poisson; negative binomial with a common k of
+10, 5 and 2; Poisson with a seasonal expectation (year and calendar-month
+effects by median polish on the facility's own series, months not interpolated
+in Stage 2); Poisson with λ multiplied by the change in the mean of the other
+facilities of the district between the window and the evaluated month. The
+southern dry-season column counts zeros in Maputo City, Maputo Province, Gaza
+and Inhambane from June to October.
+
+```{r zero-test-sensitivity}
+ZT_VENTANA   <- 3
+ZT_ALFA      <- 0.05
+PROV_SUR     <- c("cidade de maputo", "maputo provincia", "gaza", "inhambane")
+MESES_SECOS  <- 6:10
+
+zt <- df_largo %>%
+  mutate(candidato = activo & es_candidato_poisson(NC, C, TR, TE),
+         # N1 = 0 only because nobody was tested: never a neighbour for lambda,
+         # in any specification
+         sin_test  = activo & n1_cero_sin_test(NC, C, TR, TE))
+
+# Mean N1 of the other facilities of the district, same month and age group,
+# over months reported and kept as reported (for the district-adjusted λ).
+resto_dist <- zt %>% filter(activo, !fixed) %>%
+  group_by(Provincia, Distrito, edad, Fecha) %>%
+  summarise(suma_d = sum(N1), n_d = n(), .groups = "drop")
+zt <- zt %>%
+  left_join(resto_dist, by = c("Provincia", "Distrito", "edad", "Fecha")) %>%
+  mutate(suma_d = coalesce(suma_d, 0), n_d = coalesce(n_d, 0L),
+         resto  = ifelse(activo & !fixed, (suma_d - N1) / (n_d - 1), suma_d / n_d),
+         resto  = ifelse(is.finite(resto), resto, NA_real_)) %>%
+  arrange(serie, Fecha)
+
+# Year x calendar-month expectation by median polish on log(1 + x).
+esperado_mp <- function(ano, mes, x, usar) {
+  out <- rep(NA_real_, length(x))
+  if (sum(usar) < 12) return(out)
+  anos <- sort(unique(ano)); i <- which(usar)
+  m <- matrix(NA_real_, length(anos), 12)
+  m[cbind(match(ano[i], anos), mes[i])] <- log1p(x[i])
+  fo <- rowSums(!is.na(m)) > 0; co <- colSums(!is.na(m)) > 0
+  mp <- suppressWarnings(stats::medpolish(m[fo, co, drop = FALSE], na.rm = TRUE,
+                                          trace.iter = FALSE, maxiter = 20))
+  ef <- rep(NA_real_, length(anos)); ef[fo] <- mp$row
+  ec <- rep(NA_real_, 12);           ec[co] <- mp$col
+  pmax(expm1(mp$overall + ef[match(ano, anos)] + ec[mes]), 0)
+}
+
+# λ, seasonal λ and district-adjusted λ of every evaluated month
+lambdas <- zt %>% group_by(serie) %>% group_modify(function(g, key) {
+  ci <- which(g$candidato)
+  if (!length(ci)) return(tibble::tibble())
+  n <- nrow(g); lam <- lam_d <- lam_c <- rep(NA_real_, length(ci))
+  for (j in seq_along(ci)) {
+    i <- ci[j]
+    idx <- max(1, i - ZT_VENTANA):min(n, i + ZT_VENTANA)
+    idx <- idx[idx != i & g$activo[idx] & !g$sin_test[idx]]
+    if (!length(idx)) next
+    # Production leaves every evaluated zero of the window out of λ (functions.R,
+    # process_statistics), so a zero in a run of two or three is judged against
+    # reported months only. lambda_con_ceros keeps the other zeros in, as a
+    # sensitivity specification.
+    lam_c[j] <- mean(g$N1[idx])
+    idx <- idx[!g$candidato[idx]]
+    if (!length(idx)) next
+    lam[j] <- mean(g$N1[idx])
+    ref <- mean(g$resto[idx], na.rm = TRUE); di <- g$resto[i]
+    lam_d[j] <- if (is.finite(ref) && ref > 0 && is.finite(di)) lam[j] * di / ref else lam[j]
+  }
+  tibble::tibble(Fecha = g$Fecha[ci], lambda = lam, lambda_dist = lam_d,
+                 lambda_con_ceros = lam_c,
+                 lambda_estac = esperado_mp(g$Ano, g$Mes, g$N1, g$activo & !g$fixed)[ci])
+}) %>% ungroup()
+zt <- zt %>% left_join(lambdas, by = c("serie", "Fecha"))
+
+# Rejection rule of check_poisson_robust(): no neighbours or λ = 0 -> retained
+rechaza <- function(lam, k = Inf) {
+  k <- rep_len(k, length(lam))
+  p <- ifelse(is.finite(k), stats::pnbinom(0, size = pmax(k, 1e-8), mu = pmax(lam, 0)),
+              stats::ppois(0, pmax(lam, 0)))
+  zt$candidato & !is.na(lam) & lam > 0 & p < ZT_ALFA
+}
+k_prod <- ifelse(is.na(zt$k_nb), Inf, zt$k_nb)   # as k_de_serie(): no k -> Poisson
+especificaciones <- list(
+  "Negative binomial, facility-specific k (main analysis)" = rechaza(zt$lambda, k_prod),
+  "Poisson"                                                = rechaza(zt$lambda),
+  "Negative binomial, k = 10"                              = rechaza(zt$lambda, 10),
+  "Negative binomial, k = 5"                               = rechaza(zt$lambda, 5),
+  "Negative binomial, k = 2"                               = rechaza(zt$lambda, 2),
+  "Poisson, seasonal expectation (year x calendar month)"  = rechaza(zt$lambda_estac),
+  "Poisson, expectation adjusted for the district trend"   = rechaza(zt$lambda_dist),
+  # every neighbouring month in operation enters λ, the other zeros of the
+  # same short run included
+  "Negative binomial, facility-specific k, other zeros of the window included in the expected count" =
+    rechaza(zt$lambda_con_ceros, k_prod))
+
+# Linear interpolation of the rejected zeros, as process_statistics()
+interpolar <- function(rech) {
+  y <- ifelse(zt$activo, zt$N1, NA_real_); y[rech] <- NA_real_
+  stats::ave(y, zt$serie, FUN = function(v) {
+    nn <- sum(!is.na(v))
+    if (nn >= 2) zoo::na.approx(v, na.rm = FALSE, rule = 2)
+    else if (nn == 1) rep(v[!is.na(v)], length(v)) else v
+  })
+}
+
+periodo <- zt$Ano <= MAX_ANO
+sur_seco <- zt$Provincia %in% PROV_SUR & zt$Mes %in% MESES_SECOS
+zt_spec <- bind_rows(lapply(names(especificaciones), function(nm) {
+  r <- especificaciones[[nm]] & periodo
+  v <- interpolar(especificaciones[[nm]])
+  tibble::tibble(Specification = nm, `Zeros interpolated` = sum(r),
+                 `Cases added by N2` = round(sum(v[r], na.rm = TRUE)),
+                 `Southern dry-season zeros interpolated` = sum(r & sur_seco))
+})) %>%
+  mutate(`Difference vs main (%)` = round(100 * (`Cases added by N2` / `Cases added by N2`[1] - 1), 2),
+         .after = `Cases added by N2`)
+
+# Check: the main row must reproduce Stage 2 of the pipeline
+ev <- zt$candidato & periodo
+main <- especificaciones[[1]]
+cat(sprintf("Months evaluated (study period): %s | main row agrees with Fixed in %s of them\n",
+            format(sum(ev), big.mark = ","), format(sum(main[ev] == zt$fixed[ev]), big.mark = ",")))
+if (any(main[ev] != zt$fixed[ev]))
+  warning("The main row of the zero-test sensitivity does not reproduce the Stage 2 decisions (Fixed) in ",
+          sum(main[ev] != zt$fixed[ev]), " months: df_n3 may come from a run with other N2 settings.",
+          call. = FALSE)
+cat("N2 increment in the pipeline (N2 - N1 in interpolated months):",
+    format(round(sum((zt$N2 - zt$N1)[zt$fixed & periodo], na.rm = TRUE)), big.mark = ","), "\n")
+
+poi <- especificaciones[["Poisson"]] & periodo
+
+# Months with no tests but other activity: how many, whether they
+# come in runs of consecutive months, and what Stage 2 did with them. A run of
+# four or more would be the case the Methods do not cover explicitly (they are
+# tested one by one and never form a structural gap).
+st <- zt %>% dplyr::filter(periodo) %>% dplyr::arrange(serie, Fecha) %>%
+  dplyr::group_by(serie) %>%
+  dplyr::mutate(.r = { r <- rle(sin_test); rep(ifelse(r$values, r$lengths, 0L), r$lengths) }) %>%
+  dplyr::ungroup() %>% dplyr::filter(sin_test)
+st_runs <- zt %>% dplyr::filter(periodo) %>% dplyr::arrange(serie, Fecha) %>%
+  dplyr::group_by(serie) %>%
+  dplyr::summarise(runs = list({ r <- rle(sin_test); r$lengths[r$values] }), .groups = "drop") %>%
+  dplyr::pull(runs) %>% unlist()
+if (is.null(st_runs)) st_runs <- integer(0)
+
+numeros_zt <- tibble::tribble(
+  ~indicator, ~value, ~used_in,
+  "Months evaluated by the zero test (study period)", sum(ev), "Results (Classification of facility-month observations)",
+  "Zero-reporting months evaluated", sum(ev & zt$C == 0 & zt$NC == 0 & zt$TE == 0 & zt$TR == 0), "Results (Classification of facility-month observations)",
+  "Months with TE = 0 and activity evaluated", sum(ev & zt$TE == 0 & (zt$C + zt$NC + zt$TR) > 0), "Results (Classification of facility-month observations)",
+  "  of which interpolated", sum(st$fixed), "not quoted",
+  "  of which retained as zeros", sum(!st$fixed), "not quoted",
+  "  clinical cases (NC) recorded in them", sum(st$NC, na.rm = TRUE), "not quoted",
+  "  in runs of 2-3 consecutive months", sum(st$.r %in% 2:3), "not quoted",
+  "  in runs of 4 or more consecutive months", sum(st$.r >= 4), "not quoted",
+  "  longest run (months)", if (length(st_runs)) max(st_runs) else 0L, "not quoted",
+  "Interpolated, under-5", sum(zt$fixed & periodo & zt$edad == "<5"), "Results (Classification of facility-month observations)",
+  "Interpolated, \u22655", sum(zt$fixed & periodo & zt$edad == "5+"), "Results (Classification of facility-month observations)",
+  "Retained as zeros, under-5", sum(ev & !zt$fixed & zt$edad == "<5"), "Results (Classification of facility-month observations)",
+  "Retained as zeros, \u22655", sum(ev & !zt$fixed & zt$edad == "5+"), "Results (Classification of facility-month observations)",
+  "Rejected by Poisson but retained by the negative binomial", sum(poi & !main), "not quoted",
+  "  of which with expected count < 10", sum(poi & !main & zt$lambda < 10, na.rm = TRUE), "not quoted",
+  "Largest |difference vs main| in cases added by N2, any specification (%)",
+    max(abs(zt_spec$`Difference vs main (%)`)), "Results (Classification of facility-month observations); Supplementary Note 1")
+
+# Written together with the window comparison at the end of the next chunk.
+knitr::kable(zt_spec, format.args = list(big.mark = ","))
+```
+
+The dispersion figures (series with their own k, district and province
+medians) are printed by 01 (section 4) and written to its k table.
+
+---
+
+## Supplementary Note 1 — Width of the zero-test window
+
+The zero test re-run with the window narrowed to ±1 month and widened to ±6
+months (2, 6 and 12 neighbouring months; the evaluated month is always
+excluded), with the same evaluated months, the facility's own k and the same
+interpolation as in production. Uses the objects of the previous chunk. The
+baseline (±3 months) reproduces the N2 of the pipeline.
+
+```{r zero-test-window}
+lambda_ventana <- function(w) {
+  lam <- zt %>% group_by(serie) %>% group_modify(function(g, key) {
+    ci <- which(g$candidato)
+    if (!length(ci)) return(tibble::tibble())
+    n <- nrow(g)
+    lam <- vapply(ci, function(i) {
+      idx <- max(1, i - w):min(n, i + w)
+      ## as production: every evaluated zero of the window is out
+      idx <- idx[idx != i & g$activo[idx] & !g$candidato[idx]]
+      if (length(idx)) mean(g$N1[idx]) else NA_real_
+    }, numeric(1))
+    tibble::tibble(Fecha = g$Fecha[ci], lam_w = lam)
+  }) %>% ungroup()
+  zt %>% select(serie, Fecha) %>% left_join(lam, by = c("serie", "Fecha")) %>% pull(lam_w)   # zt row order
+}
+N1_activo <- sum(zt$N1[zt$activo & periodo])
+zt_window <- bind_rows(lapply(c(1, 3, 6), function(w) {
+  r <- rechaza(lambda_ventana(w), k_prod)
+  v <- interpolar(r)
+  tibble::tibble(Scenario = sprintf("%s (±%d month%s; %d neighbouring months)",
+                                    c("1" = "Short", "3" = "Baseline", "6" = "Long")[as.character(w)],
+                                    w, ifelse(w == 1, "", "s"), 2 * w),
+                 `Zeros interpolated` = sum(r & periodo),
+                 `Cases added by N2` = round(sum(v[r & periodo], na.rm = TRUE)),
+                 `Total N2 cases` = round(N1_activo + sum(v[r & periodo], na.rm = TRUE)))
+})) %>%
+  mutate(`Difference in cases added by N2 vs baseline (%)` =
+           round(100 * (`Cases added by N2` / `Cases added by N2`[2] - 1), 2),
+         `Difference in total N2 vs baseline (%)` =
+           round(100 * (`Total N2 cases` / `Total N2 cases`[2] - 1), 3))
+
+cat("N2 total of the pipeline (study period, months in operation outside structural gaps):",
+    format(round(sum(zt$N2[zt$activo & periodo], na.rm = TRUE)), big.mark = ","), "\n")
+numeros_zt <- bind_rows(numeros_zt, tibble::tibble(
+  indicator = c("Window +-1 month: change in the cases added by N2 vs baseline (%)",
+                "Window +-6 months: change in the cases added by N2 vs baseline (%)"),
+  value = zt_window$`Difference in cases added by N2 vs baseline (%)`[c(1, 3)],
+  used_in = "Supplementary Note 1"))
+write_xlsx(list(key_numbers = numeros_zt, distribution = zt_spec, window = zt_window),
+           file.path(DIR_TAB, "Numbers_ZeroTest_Sensitivity.xlsx"))
+knitr::kable(zt_window, format.args = list(big.mark = ","))
+knitr::kable(numeros_zt)
+```
+
+---
+
+## Supplementary Tables 2 and 3 — Impact of each correction stage on district incidence
+
+The pipeline adjusts numerators only: the population of a district-year is
+the same at every stage, so any difference in incidence between stages is the
+difference in cases. This section builds the district-year table from the same
+inputs as Fig. 4 (cases at each stage and population), but keeps Maputo City's
+seven urban districts separate, as in every correction (161 districts); they are
+merged only on the maps of Fig. 4 and Supplementary Fig. 5. It
+reports, for each correction stage, how many district-years it changes and by how
+much (Supplementary Table 2, part A), the national incidence by year at each stage
+(Supplementary Table 2, part B), and the district-years that move to another WHO incidence
+stratum between the cleaned and the corrected series (Supplementary Table 3).
+Both parts of Supplementary Table 2 start from reported cases (C + NC before the
+C > TE rule of 01), so that the effect of data cleaning is shown next to the
+correction stages.
+
+WHO strata (A framework for malaria elimination, 2017): very low < 100,
+low 100–249, moderate 250–449, high >= 450 cases per 1,000 per year. District-
+years with no data at all (no cleaned cases or no N3 estimate) are excluded.
+
+```{r tables-s2-s3}
+UMBRALES_OMS <- c(100, 250, 450)
+ESTRATOS_OMS <- c("Very low", "Low", "Moderate", "High")
+CAMBIO_MIN   <- 0.1   # % change below which a district-year counts as unchanged
+
+k_ <- c("Provincia", "Distrito", "Ano")
+norm_claves <- function(d) d %>%
+  mutate(Provincia = tolower(str_trim(Provincia)), Distrito = tolower(str_trim(Distrito)),
+         Ano = as.numeric(as.character(Ano))) %>%
+  filter(Ano <= MAX_ANO)
+# N1 by district-year, each age group counted where it is in operation (as
+# resumen_ajustes for Fig. 4a, without merging Maputo City)
+n1_dy <- df_n3 %>% norm_claves() %>%
+  mutate(N1 = suma_edades_operativas(N1m, N1M, fuera_operacion_m, fuera_operacion_M)) %>%
+  group_by(across(all_of(k_))) %>%
+  summarise(N1 = sum(N1, na.rm = TRUE), .groups = "drop")
+dy <- n1_dy %>%
+  inner_join(df_delta_n3_a %>% norm_claves() %>%
+               select(all_of(k_), Raw = Annual_Cases, N2 = Annual_Cases_N2, N3 = Annual_Cases_N3, Population),
+             by = k_) %>%
+  filter(coalesce(Raw, 0) > 0, !is.na(N3), coalesce(Population, 0) > 0) %>%
+  mutate(across(c(Raw, N1, N2, N3), ~ 1000 * .x / Population, .names = "Inc_{.col}"),
+         across(c(Inc_Raw, Inc_N1, Inc_N2, Inc_N3),
+                ~ findInterval(.x, UMBRALES_OMS) + 1L, .names = "Str_{substring(.col, 5)}"))
+
+# Reported cases (C + NC before the C > TE rule of 01) = cleaned cases plus the
+# cases of the zeroed C > TE records (`viol`, section "Sensitivity: C > TE records
+# kept"; confirmed from C_descartado, clinical from df_final_actualizada.xlsx)
+desc_dy <- viol %>%
+  transmute(Provincia, Distrito, Ano, Descartados = C_descartado + NC_kept) %>%
+  norm_claves() %>%
+  group_by(across(all_of(k_))) %>%
+  summarise(Discarded = sum(Descartados), .groups = "drop")
+dy <- dy %>%
+  left_join(desc_dy, by = k_) %>%
+  mutate(Discarded = coalesce(Discarded, 0), Reported = Raw + Discarded,
+         Inc_Reported = 1000 * Reported / Population,
+         Str_Reported = findInterval(Inc_Reported, UMBRALES_OMS) + 1L)
+
+etapas <- tibble(
+  Stage = c("Data cleaning (reported to cleaned)", "Positivity adjustment (cleaned to N1)",
+            "Short-gap interpolation (N1 to N2)", "Structural gap imputation (N2 to N3)",
+            "All correction stages (cleaned to N3)", "Cleaning and correction (reported to N3)"),
+  desde = c("Reported", "Raw", "N1", "N2", "Raw", "Reported"),
+  hasta = c("Raw", "N1", "N2", "N3", "N3", "N3"))
+pct_cambio <- function(a, b) 100 * (dy[[b]] - dy[[a]]) / dy[[a]]
+
+S2_A <- bind_rows(lapply(seq_len(nrow(etapas)), function(i) {
+  p  <- pct_cambio(etapas$desde[i], etapas$hasta[i])
+  ch <- abs(p) > CAMBIO_MIN
+  de <- dy[[paste0("Str_", etapas$hasta[i])]] - dy[[paste0("Str_", etapas$desde[i])]]
+  tibble(Stage = etapas$Stage[i],
+         `District-years increased (>0.1%)` = sum(p > CAMBIO_MIN),
+         `District-years decreased (<-0.1%)` = sum(p < -CAMBIO_MIN),
+         `Median absolute change among those changed (%)` = round(median(abs(p[ch])), 1),
+         `Change >5% (n)` = sum(abs(p) > 5), `Change >10% (n)` = sum(abs(p) > 10),
+         `Change >20% (n)` = sum(abs(p) > 20),
+         `Largest decrease (%)` = round(min(p), 1), `Largest increase (%)` = round(max(p), 1),
+         `Moved to a higher WHO stratum (n)` = sum(de > 0),
+         `Moved to a lower WHO stratum (n)` = sum(de < 0))
+}))
+
+nac <- dy %>% group_by(Year = Ano) %>%
+  summarise(Population = sum(Population), across(c(Reported, Raw, N1, N2, N3), sum), .groups = "drop") %>%
+  mutate(across(c(Reported, Raw, N1, N2, N3), ~ 1000 * .x / Population, .names = "Incidence {.col}"))
+primero <- nac[nac$Year == min(nac$Year), ]; ultimo <- nac[nac$Year == max(nac$Year), ]
+cambio_pct <- function(v) round(100 * (ultimo[[v]] / primero[[v]] - 1), 1)
+S2_B <- bind_rows(
+  nac %>% transmute(Year = as.character(Year), Population,
+                    across(starts_with("Incidence"), ~ round(.x, 1)),
+                    `Difference N3 vs cleaned (%)` = round(100 * (N3 - Raw) / Raw, 2)),
+  tibble(Year = paste0("Change ", primero$Year, "-", ultimo$Year, " (%)"),
+         `Incidence Reported` = cambio_pct("Incidence Reported"),
+         `Incidence Raw` = cambio_pct("Incidence Raw"), `Incidence N1` = cambio_pct("Incidence N1"),
+         `Incidence N2` = cambio_pct("Incidence N2"), `Incidence N3` = cambio_pct("Incidence N3")))
+# "Raw" is the internal name of the cleaned cases; the table says "cleaned"
+S2_B <- dplyr::rename(S2_B, `Incidence reported` = `Incidence Reported`, `Incidence cleaned` = `Incidence Raw`)
+
+# Linear trend of national incidence across all nine years, not only the end
+# points (Results (Cumulative impact of the correction stages): "None of the three series showed a
+# statistically significant linear trend over the nine years (p >= 0.32)").
+tendencia_inc <- bind_rows(lapply(c("Incidence Reported", "Incidence Raw", "Incidence N3"), function(v) {
+  m <- lm(nac[[v]] ~ as.numeric(as.character(nac$Year)))
+  co <- summary(m)$coefficients[2, ]
+  tibble(Series = sub("Reported", "reported", sub("Raw", "cleaned", v)), Slope_per_1000_per_year = round(unname(co[1]), 2),
+         CI95_low = round(confint(m)[2, 1], 2), CI95_high = round(confint(m)[2, 2], 2),
+         p = round(unname(co[4]), 2))
+}))
+print(tendencia_inc)
+
+etapa_cambio <- function(raw, n1, n2, n3) {
+  e <- cbind(ifelse(n1 != raw, "Positivity adjustment", NA), ifelse(n2 != n1, "Short-gap interpolation", NA),
+             ifelse(n3 != n2, "Structural gap imputation", NA))
+  apply(e, 1, function(x) paste(stats::na.omit(x), collapse = " + "))
+}
+# "cidade de inhambane" -> "Cidade de Inhambane" (particles in lower case)
+titulo <- function(x) gsub("\\b(De|Da|Do|Das|Dos)\\b", "\\L\\1", str_to_title(x), perl = TRUE)
+S3_strata <- dy %>% filter(Str_N3 != Str_Raw) %>%
+  mutate(`Crossed at` = etapa_cambio(Str_Raw, Str_N1, Str_N2, Str_N3)) %>%
+  mutate(`Cleaned within 10% of threshold` = {
+           sig <- UMBRALES_OMS[pmin(Str_Raw, length(UMBRALES_OMS))]
+           ifelse(Str_N3 > Str_Raw, (sig - Inc_Raw) / sig < 0.10, NA)
+         },
+         `Stratum cleaned` = ESTRATOS_OMS[Str_Raw], `Stratum N3` = ESTRATOS_OMS[Str_N3]) %>%
+  arrange(Provincia, Distrito, Ano) %>%
+  # "lalalua" is the spelling of the database keys; the district
+  # is Lalaua, as the manuscript writes it.
+  transmute(Province = titulo(Provincia),
+            District = sub("^Lalalua$", "Lalaua", titulo(Distrito)), Year = Ano,
+            `Incidence cleaned` = round(Inc_Raw, 1), `Incidence N1` = round(Inc_N1, 1),
+            `Incidence N2` = round(Inc_N2, 1), `Incidence N3` = round(Inc_N3, 1),
+            `Stratum cleaned`, `Stratum N3`, `Crossed at`, `Cleaned within 10% of threshold`)
+
+cat(sprintf("District-years: %d (%d districts). Stratum changes cleaned -> N3: %d up, %d down, in %d districts.\n",
+            nrow(dy), n_distinct(paste(dy$Provincia, dy$Distrito)),
+            sum(dy$Str_N3 > dy$Str_Raw), sum(dy$Str_N3 < dy$Str_Raw),
+            n_distinct(paste(S3_strata$Province, S3_strata$District))))
+write_xlsx(list(S2_A_by_stage = S2_A, S2_B_national_by_year = S2_B,
+                incidence_trend = tendencia_inc,
+                district_years = dy %>% select(-starts_with("Str_"))),
+           file.path(DIR_TAB, "Supplementary_Table_2_Stage_Impact.xlsx"))
+write_xlsx(S3_strata, file.path(DIR_TAB, "Supplementary_Table_3_WHO_Strata_Changes.xlsx"))
+knitr::kable(S2_A)
+knitr::kable(S2_B)
+knitr::kable(S3_strata)
+```
+
+---
+
+## Results — Correction against reported cases
+
+Cleaned cases, the reference of every comparison above, are C + NC after the
+C > TE rule of 01 (Section 2c), which sets every variable of a C > TE record to
+zero. Reported cases are C + NC as recorded in DHIS2 before that rule, one
+record per facility-month as assembled by 00. They are the cleaned cases plus
+the cases of the zeroed records, taken from `viol` (section "C > TE records kept,
+with TE = C"): confirmed cases from `C_descartado`, clinical cases from
+`df_final_actualizada.xlsx`.
+
+This section repeats the main comparisons against reported cases: the national
+total, the correction by year and its trend, the change in national incidence
+over the study period (same district-years and population as Supplementary
+Table 2, part B), and the district-years that change by more than 10% or move
+to another WHO stratum. The reported totals are also checked against
+`df_final_actualizada.xlsx`, so that any other difference between the file 01
+starts from and the cleaned cases shows up. Written to
+`Numbers_Cleaned_vs_Reported.xlsx`.
+
+```{r cleaned-vs-reported}
+# Cases of the zeroed C > TE records, one row per record
+desc_reg <- viol %>%
+  transmute(Provincia, Distrito, Ano, Descartados = C_descartado + NC_kept) %>%
+  norm_claves()
+
+# 1. National, by year, all facilities (the unrounded series of Fig. 3b)
+nac_rep <- df_anual_pct %>%
+  transmute(Ano = as.integer(Ano), Cleaned = Raw_Cases, N3 = N3_Cases) %>%
+  left_join(desc_reg %>% group_by(Ano = as.integer(Ano)) %>%
+              summarise(Discarded = sum(Descartados), .groups = "drop"), by = "Ano") %>%
+  mutate(Discarded = coalesce(Discarded, 0), Reported = Cleaned + Discarded,
+         `Correction over cleaned (%)`  = 100 * (N3 / Cleaned - 1),
+         `Correction over reported (%)` = 100 * (N3 / Reported - 1))
+m_rep <- lm(`Correction over reported (%)` ~ Ano, data = nac_rep)
+
+# 2. Check against the file 01 starts from (df_final_actualizada, written by 00)
+rep_00 <- orig_largo %>%
+  mutate(Ano = as.integer(format(Fecha, "%Y"))) %>%
+  filter(Ano >= ANO_INICIO, Ano <= MAX_ANO) %>%
+  group_by(Ano) %>%
+  summarise(Reported_00 = sum(coalesce(C0, 0) + coalesce(NC0, 0)), .groups = "drop")
+nac_rep <- nac_rep %>%
+  left_join(rep_00, by = "Ano") %>%
+  mutate(`Reported minus df_final_actualizada` = Reported - Reported_00)
+
+# 3. District-years of Supplementary Table 2: national incidence, change >10%
+#    and WHO stratum, against reported and against cleaned cases
+dy_rep <- dy   # Reported, Inc_Reported and Str_Reported are added in "tables-s2-s3"
+inc_rep <- dy_rep %>%
+  group_by(Year = Ano) %>%
+  summarise(Population = sum(Population), Reported = sum(Reported), Cleaned = sum(Raw),
+            N3 = sum(N3), .groups = "drop") %>%
+  mutate(across(c(Reported, Cleaned, N3), ~ 1000 * .x / Population, .names = "Incidence {.col}"))
+i0 <- inc_rep[inc_rep$Year == min(inc_rep$Year), ]
+i1 <- inc_rep[inc_rep$Year == max(inc_rep$Year), ]
+cambio_inc <- function(v) round(100 * (i1[[v]] / i0[[v]] - 1), 1)
+# Linear trend of reported national incidence, as in tendencia_inc (Supplementary Table 2)
+m_inc_rep <- lm(`Incidence Reported` ~ Year, data = inc_rep)
+pc_rep <- 100 * (dy_rep$N3 - dy_rep$Reported) / dy_rep$Reported
+pc_cl  <- 100 * (dy_rep$N3 - dy_rep$Raw) / dy_rep$Raw
+
+# District-years whose WHO stratum differs between series (reported, cleaned, N3)
+estr <- dy_rep %>%
+  mutate(up_rep = Str_N3 > Str_Reported, up_cl = Str_N3 > Str_Raw) %>%
+  filter(Str_N3 != Str_Reported | Str_N3 != Str_Raw | Str_Raw != Str_Reported)
+estr_tab <- estr %>%
+  arrange(Provincia, Distrito, Ano) %>%
+  transmute(Province = Provincia, District = Distrito, Year = Ano,
+            `Incidence reported` = round(Inc_Reported, 1), `Incidence cleaned` = round(Inc_Raw, 1),
+            `Incidence N3` = round(Inc_N3, 1),
+            `Stratum reported` = ESTRATOS_OMS[Str_Reported], `Stratum cleaned` = ESTRATOS_OMS[Str_Raw],
+            `Stratum N3` = ESTRATOS_OMS[Str_N3],
+            `Higher stratum, reported to N3` = up_rep, `Higher stratum, cleaned to N3` = up_cl)
+
+tot <- function(v) sum(nac_rep[[v]])
+clave_rep <- tibble::tribble(
+  ~indicator, ~value,
+  "Reported cases (C + NC before the C > TE rule)",           round(tot("Reported")),
+  "Cleaned cases (C + NC after the rule)",                    round(tot("Cleaned")),
+  "Cases discarded by the C > TE rule",                       round(tot("Discarded")),
+  "Discarded as % of reported",                               round(100 * tot("Discarded") / tot("Reported"), 2),
+  "N3 cases",                                                 round(tot("N3")),
+  "N3 minus cleaned",                                         round(tot("N3") - tot("Cleaned")),
+  "Correction over cleaned (%)",                              round(100 * (tot("N3") / tot("Cleaned") - 1), 2),
+  "N3 minus reported",                                        round(tot("N3") - tot("Reported")),
+  "Correction over reported (%)",                             round(100 * (tot("N3") / tot("Reported") - 1), 2),
+  sprintf("Correction over reported, %d (%%)", min(nac_rep$Ano)), round(dplyr::first(nac_rep$`Correction over reported (%)`), 2),
+  sprintf("Correction over reported, %d (%%)", max(nac_rep$Ano)), round(dplyr::last(nac_rep$`Correction over reported (%)`), 2),
+  "Trend of the annual correction over reported (pp per year)", round(unname(coef(m_rep)["Ano"]), 3),
+  "Trend of the annual correction over reported, p",          signif(summary(m_rep)$coefficients["Ano", 4], 3),
+  sprintf("Change in national incidence %d-%d, reported (%%)", i0$Year, i1$Year), cambio_inc("Incidence Reported"),
+  sprintf("Change in national incidence %d-%d, cleaned (%%)", i0$Year, i1$Year),  cambio_inc("Incidence Cleaned"),
+  sprintf("Change in national incidence %d-%d, N3 (%%)", i0$Year, i1$Year),       cambio_inc("Incidence N3"),
+  "Linear trend of national incidence, reported (per 1,000 per year)", round(unname(coef(m_inc_rep)["Year"]), 2),
+  "Linear trend of national incidence, reported, p",          round(summary(m_inc_rep)$coefficients["Year", 4], 2),
+  "District-years compared",                                  nrow(dy_rep),
+  "District-years changing >10%, reported to N3 (n)",         sum(abs(pc_rep) > 10),
+  "District-years changing >10%, cleaned to N3 (n)",          sum(abs(pc_cl) > 10),
+  "District-years to a higher WHO stratum, reported to N3 (n)", sum(dy_rep$Str_N3 > dy_rep$Str_Reported),
+  "District-years to a lower WHO stratum, reported to N3 (n)",  sum(dy_rep$Str_N3 < dy_rep$Str_Reported),
+  "District-years to a higher WHO stratum, cleaned to N3 (n)",  sum(dy_rep$Str_N3 > dy_rep$Str_Raw),
+  "District-years to a lower WHO stratum, cleaned to N3 (n)",   sum(dy_rep$Str_N3 < dy_rep$Str_Raw),
+  "District-years to a higher WHO stratum in both comparisons (n)", sum(estr$up_rep & estr$up_cl),
+  "District-years to a higher WHO stratum only against cleaned (n)", sum(estr$up_cl & !estr$up_rep),
+  "District-years to a higher WHO stratum only against reported (n)", sum(estr$up_rep & !estr$up_cl),
+  "District-years whose stratum differs between reported and cleaned (n)", sum(dy_rep$Str_Raw != dy_rep$Str_Reported),
+  "Discarded cases outside the district-years compared",      round(sum(desc_reg$Descartados) - sum(dy_rep$Discarded)),
+  "Reported minus df_final_actualizada, study period",        round(tot("Reported") - sum(nac_rep$Reported_00, na.rm = TRUE)))
+
+write_xlsx(list(key_numbers       = clave_rep,
+                national_by_year  = nac_rep %>% mutate(across(where(is.double), ~ round(.x, 2))),
+                incidence_by_year = inc_rep %>% mutate(across(where(is.double), ~ round(.x, 1))),
+                strata_changes    = estr_tab),
+           file.path(DIR_TAB, "Numbers_Cleaned_vs_Reported.xlsx"))
+print(as.data.frame(clave_rep))
+print(as.data.frame(nac_rep))
+```
+
+### Results — Size of the correction at facility level (cleaned to N3)
+
+The same comparison as Supplementary Table 2, part A, but for facility-years:
+N3 against cleaned cases (C + NC, both age groups, after the C > TE rule of 01),
+as in "All correction stages", and against reported cases (cleaned plus the
+cases of the zeroed C > TE records), as in "Cleaning and correction". N3 counts
+each age group in the months it is in operation. Facility-years with no case in
+the baseline are excluded, since their percentage change is undefined. The
+cleaned comparison is quoted in Results (Spatial distribution of the corrections); the
+reported one in the abstract, the same paragraph and the Discussion.
+
+```{r facility-level-change}
+k_fy <- c("Provincia", "Distrito", "US", "Ano")
+fy_all <- df_n3 %>%
+  norm_claves() %>%
+  mutate(Raw = Cm + CM + NCm + NCM,
+         N3  = suma_edades_operativas(N3m, N3M, fuera_operacion_m, fuera_operacion_M)) %>%
+  group_by(across(all_of(k_fy))) %>%
+  summarise(Raw = sum(Raw, na.rm = TRUE), N3 = sum(N3, na.rm = TRUE), .groups = "drop")
+
+# Reported cases by facility-year: cleaned plus the cases of the zeroed C > TE
+# records (`viol`), as for the district-years of Supplementary Table 2
+desc_fy <- viol %>%
+  transmute(Provincia, Distrito, US, Ano, Descartados = C_descartado + NC_kept) %>%
+  norm_claves() %>%
+  group_by(across(all_of(k_fy))) %>%
+  summarise(Discarded = sum(Descartados), .groups = "drop")
+fy_all <- fy_all %>%
+  left_join(desc_fy, by = k_fy) %>%
+  mutate(Discarded = coalesce(Discarded, 0), Reported = Raw + Discarded)
+cat("Discarded cases outside the facility-years compared (should be 0):",
+    round(sum(desc_fy$Discarded) - sum(fy_all$Discarded)), "\n")
+
+fy     <- fy_all %>% filter(Raw > 0)      %>% mutate(pct = 100 * (N3 - Raw) / Raw)
+fy_rep <- fy_all %>% filter(Reported > 0) %>% mutate(pct = 100 * (N3 - Reported) / Reported)
+
+resumen_fy <- function(d) d %>% summarise(
+  `Facility-years`                    = n(),
+  `Changed >5% (n)`                   = sum(abs(pct) > 5),
+  `Changed >10% (n)`                  = sum(abs(pct) > 10),
+  `Changed >10% (%)`                  = round(100 * mean(abs(pct) > 10), 1),
+  `Changed >25% (n)`                  = sum(abs(pct) > 25),
+  `Changed >25% (%)`                  = round(100 * mean(abs(pct) > 25), 1),
+  `Median absolute change, changed (%)` = round(median(abs(pct[abs(pct) > CAMBIO_MIN])), 1),
+  `Largest increase (%)`              = round(max(pct), 1),
+  `Largest decrease (%)`              = round(min(pct), 1))
+
+fy_nacional  <- resumen_fy(fy) %>% mutate(Provincia = "National", .before = 1)
+fy_provincia <- resumen_fy(fy %>% group_by(Provincia)) %>%
+  provincia_a_ingles(factorise = FALSE) %>% arrange(desc(`Changed >10% (%)`))
+fy_nacional_rep  <- resumen_fy(fy_rep) %>% mutate(Provincia = "National", .before = 1)
+fy_provincia_rep <- resumen_fy(fy_rep %>% group_by(Provincia)) %>%
+  provincia_a_ingles(factorise = FALSE) %>% arrange(desc(`Changed >10% (%)`))
+
+print(as.data.frame(fy_nacional))
+print(as.data.frame(fy_nacional_rep))
+print(as.data.frame(fy_provincia))
+write_xlsx(list(national = fy_nacional, by_province = fy_provincia,
+                national_vs_reported = fy_nacional_rep,
+                by_province_vs_reported = fy_provincia_rep,
+                facility_years = fy_all),
+           file.path(DIR_TAB, "Numbers_Results_Facility_Level_Change.xlsx"))
+cat("OK Numbers_Results_Facility_Level_Change.xlsx\n")
+```
+
+---
+
+## Supplementary Table 6 — Comparison with the standard completeness adjustment
+
+The standard (WHO) adjustment divides the cases reported by the proportion of
+expected reports received. The SIS-MA reporting rate (forms received / forms
+expected) is not in our data, so "received" is rebuilt from the
+monthly values as close as possible to a submitted form:
+
+* Unit: facility-month (one MAL form covers both age groups). The form counts
+  as received if either age group meets one of these:
+  1. any malaria value different from zero (C, NC, TE, TR), including the
+     month-records with C > TE, which 01 sets to zero (`c_te`), and the months
+     with TE = 0 but other activity: the form was clearly submitted, even if
+     its values are inconsistent;
+  2. outpatient consultations > 0 (`OPD`, same MAL form), when
+     `S6_CONSULTAS_COMO_RECIBIDO` is TRUE;
+  3. an all-zero month kept as a genuine zero by the plausibility test of
+     Stage 2 (in operation, not interpolated, not in a structural gap).
+  All-zero months interpolated in Stage 2 or inside structural gaps, with no
+  consultations, count as not received: empty cells and zeros cannot be told
+  apart in the export (00 sums empty cells as 0).
+* Expected: facility-months in operation (not before opening or after
+  closure), plus any month with a received form.
+* Cases of the received forms: N1 as reported. For C > TE records, C + NC
+  (TE = C, positivity 1, as in the C > TE sensitivity analysis above; needs
+  `viol` from that chunk); for months with TE = 0, N1 = 0 as in Stage 1.
+* Completeness adjustment = cases of the received forms / (received /
+  expected), by district-year, summed to national level and compared with N3.
+
+Every number of the Results, the Discussion and Supplementary Table 6 about this
+comparison comes from
+`Supplementary_Table_6_Standard_Completeness.xlsx`.
+
+```{r table-s6}
+S6_CONSULTAS_COMO_RECIBIDO <- TRUE
+
+claves <- c("Provincia", "Distrito", "US", "Fecha", "edad")
+kept_cte <- viol %>% dplyr::select(dplyr::all_of(claves), N1_alt)
+
+s6_reg <- df_largo %>%
+  filter(Ano <= MAX_ANO) %>%
+  left_join(kept_cte, by = claves) %>%
+  mutate(
+    actividad = c_te | (dplyr::coalesce(C, 0) + dplyr::coalesce(NC, 0) +
+                        dplyr::coalesce(TE, 0) + dplyr::coalesce(TR, 0)) > 0,
+    consultas = S6_CONSULTAS_COMO_RECIBIDO & dplyr::coalesce(OPD, 0) > 0,
+    cero_real = !actividad & !fuera & !struct & !fixed,
+    recibido  = actividad | consultas | cero_real,
+    N1_std    = ifelse(c_te, dplyr::coalesce(N1_alt, C_descartado), N1),
+    motivo = dplyr::case_when(
+      c_te                                        ~ "received: C > TE (set to zero in 01)",
+      actividad & dplyr::coalesce(TE, 0) == 0     ~ "received: TE = 0 with other activity",
+      actividad                                   ~ "received: malaria values",
+      consultas                                   ~ "received: consultations only, malaria all zero",
+      cero_real                                   ~ "received: zero kept by the plausibility test",
+      fuera                                       ~ "not expected: outside operation",
+      struct                                      ~ "not received: structural gap",
+      fixed                                       ~ "not received: zero interpolated in Stage 2",
+      TRUE                                        ~ "not received: other"))
+if (all(is.na(s6_reg$OPD)))
+  warning("OPD not found in df_n3 (re-run 00 and 01): Supplementary Table 6 ignores consultations.", call. = FALSE)
+
+# One row per facility-month (one form)
+s6_fm <- s6_reg %>%
+  group_by(Provincia, Distrito, US, Fecha, Ano) %>%
+  summarise(recibido = any(recibido), esperado = any(!fuera) | any(recibido),
+            N1_recibido = sum(N1_std), N3 = sum(N3, na.rm = TRUE), .groups = "drop") %>%
+  mutate(N1_recibido = ifelse(recibido, N1_recibido, 0))
+
+conv_dy <- s6_fm %>%
+  group_by(Provincia, Distrito, Ano) %>%
+  summarise(esperados = sum(esperado), recibidos = sum(recibido & esperado),
+            N1_recibido = sum(N1_recibido), N3 = sum(N3), .groups = "drop") %>%
+  mutate(Completeness = recibidos / esperados,
+         Standard = ifelse(Completeness > 0, N1_recibido / Completeness, NA_real_),
+         Difference_pct = 100 * (Standard - N3) / N3)
+
+S6 <- conv_dy %>% group_by(Year = as.character(Ano)) %>%
+  summarise(N3 = sum(N3), `Completeness adjustment` = sum(Standard, na.rm = TRUE),
+            `Reporting completeness (%)` = round(100 * sum(recibidos) / sum(esperados), 1),
+            .groups = "drop")
+S6 <- bind_rows(S6, tibble::tibble(Year = paste0(ANO_INICIO, "-", MAX_ANO), N3 = sum(S6$N3),
+                                   `Completeness adjustment` = sum(S6$`Completeness adjustment`),
+                                   `Reporting completeness (%)` = round(100 * sum(conv_dy$recibidos) /
+                                                                          sum(conv_dy$esperados), 1))) %>%
+  mutate(across(c(N3, `Completeness adjustment`), round),
+         `Difference (%)` = round(100 * (`Completeness adjustment` - N3) / N3, 2)) %>%
+  dplyr::relocate(`Reporting completeness (%)`, .after = Year)
+
+con_dato <- conv_dy %>% filter(recibidos > 0)
+grandes  <- con_dato %>% filter(abs(Difference_pct) > 10)
+cd_extremos <- con_dato %>% filter(Provincia == "cabo delgado", Standard / N3 >= 3) %>%
+  transmute(Distrito, Ano, Completeness = round(Completeness, 2), Ratio = round(Standard / N3, 1))
+
+# How each facility-month-age record was classified (study period)
+clasif <- s6_reg %>% count(motivo, name = "records") %>%
+  mutate(pct = round(100 * records / sum(records), 2)) %>% arrange(motivo)
+
+# Zero-reporting months (all malaria values zero, in operation): how many show
+# a submitted form through consultations. Only rows with consultations data
+# (OPD > 0 somewhere in that facility-year) are informative.
+cero_meses <- s6_reg %>% filter(!actividad, !fuera)
+nota_s6 <- tibble::tribble(
+  ~indicator, ~value,
+  "Facility-months expected (study period)", sum(s6_fm$esperado),
+  "Facility-months with a received form", sum(s6_fm$recibido & s6_fm$esperado),
+  "National reporting completeness 2017-2025 (%)", round(100 * sum(s6_fm$recibido & s6_fm$esperado) / sum(s6_fm$esperado), 1),
+  "District-years with at least one received form", nrow(con_dato),
+  "Spearman rho, completeness adjustment vs N3 (district-years)", round(stats::cor(con_dato$Standard, con_dato$N3, method = "spearman"), 3),
+  "District-years differing by more than 10%", nrow(grandes),
+  "  of which in Cabo Delgado", sum(grandes$Provincia == "cabo delgado"),
+  "Cabo Delgado district-years with adjustment >= 3 x N3", nrow(cd_extremos),
+  "  their completeness, min (%)", if (nrow(cd_extremos)) round(100 * min(cd_extremos$Completeness)) else NA,
+  "  their completeness, max (%)", if (nrow(cd_extremos)) round(100 * max(cd_extremos$Completeness)) else NA,
+  "  their ratio, min", if (nrow(cd_extremos)) min(cd_extremos$Ratio) else NA,
+  "  their ratio, max", if (nrow(cd_extremos)) max(cd_extremos$Ratio) else NA,
+  "Zero-reporting records in operation (age-group level)", nrow(cero_meses),
+  "  with consultations recorded (form submitted)", sum(cero_meses$consultas),
+  "  in structural gaps", sum(cero_meses$struct),
+  "  in structural gaps, with consultations recorded", sum(cero_meses$struct & cero_meses$consultas),
+  "  interpolated in Stage 2", sum(cero_meses$fixed),
+  "  interpolated in Stage 2, with consultations recorded", sum(cero_meses$fixed & cero_meses$consultas),
+  "C > TE records counted as received", sum(s6_reg$c_te),
+  "  without a match in df_final_actualizada (C_descartado used)", sum(s6_reg$c_te & is.na(s6_reg$N1_alt)),
+  "TE = 0 records with other activity counted as received", sum(s6_reg$motivo == "received: TE = 0 with other activity"))
+
+
+write_xlsx(list(Supplementary_Table_6 = S6, note_numbers = nota_s6, classification = clasif,
+                cabo_delgado_ratio_3plus = cd_extremos, district_years = conv_dy),
+           file.path(DIR_TAB, "Supplementary_Table_6_Standard_Completeness.xlsx"))
+knitr::kable(S6, format.args = list(big.mark = ","))
+knitr::kable(nota_s6)
+knitr::kable(clasif, format.args = list(big.mark = ","))
+knitr::kable(cd_extremos)
+```
+
+
+---
+
+## Manuscript tables and index of every manuscript item
+
+Table 1 is assembled here from its two halves. The supplementary tables
+computed by earlier scripts are copied into `04_paper/tables/` under their
+manuscript names, so the complete set sits in one folder. Finally,
+`Paper_items_index.xlsx` lists every figure and table of the manuscript with
+the file that holds it, the script that produces it and whether the file was
+found, so a missing item is visible at a glance rather than discovered while
+writing.
+
+```{r manuscript-table-1}
+# Table 1 has two halves computed in different scripts: the N2 rows
+# (short-gap interpolation, 02) and the N3 rows (structural gap imputation,
+# 03b). Both carry 95% intervals from the same facility bootstrap, stratified
+# by province (boot_cluster_ci() in functions.R). They are stacked here with
+# shared columns, in the order the paper prints them.
+t1_n2_path <- file.path(DIRS$qc_tables,  "Table_Paper_CV_N2_ByGapLength.xlsx")
+t1_n3_path <- file.path(DIRS$imp_tables, "Table_Paper_CV_N3_ByGapLength.xlsx")
+
+# 03b scores the N3 cross-validation for <5, 5+ and both age groups combined
+# (column Age group). Table 1 takes "Both", the same unit as the N2 rows, so
+# the two halves are comparable.
+TABLA1_N3_EDAD <- "Both"
+
+if (file.exists(t1_n2_path) && file.exists(t1_n3_path)) {
+  t1_n2 <- read_excel(t1_n2_path)
+  t1_n3_todas <- read_excel(t1_n3_path)
+  if (!"Age group" %in% names(t1_n3_todas) || !TABLA1_N3_EDAD %in% t1_n3_todas$`Age group`)
+    stop("No ", TABLA1_N3_EDAD, " rows in Table_Paper_CV_N3_ByGapLength.xlsx: run 03 and 03b first.",
+         call. = FALSE)
+  t1_n3 <- t1_n3_todas %>% dplyr::filter(`Age group` == TABLA1_N3_EDAD)
+  txt   <- function(x) as.character(x)
+  # The N2 intervals come from 02.
+  if (!all(c("Spearman rho (95% CI)", "Bias % (95% CI)") %in% names(t1_n2)))
+    stop("Table_Paper_CV_N2_ByGapLength.xlsx has no 95% intervals: run 02 first.",
+         call. = FALSE)
+
+  tabla_1 <- dplyr::bind_rows(
+    tibble::tibble(Stage = "Short-gap interpolation (N2)",
+                   `Gap (months)`         = txt(t1_n2$`Gap (months)`),
+                   `N obs.`               = t1_n2$`N obs`,
+                   `Mean true`            = t1_n2$`Mean N2 true`,
+                   `Spearman rho (95% CI)` = t1_n2$`Spearman rho (95% CI)`,
+                   MAE                    = t1_n2$MAE,
+                   `MAE (% mean)`         = t1_n2$`MAE (% mean)`,
+                   RMSE                   = t1_n2$RMSE,
+                   `Bias % (95% CI)`      = t1_n2$`Bias % (95% CI)`,
+                   `Within 10%`           = t1_n2$`Within 10%`,
+                   `Within 25%`           = t1_n2$`Within 25%`),
+    tibble::tibble(Stage = "Structural gap imputation (N3)",
+                   `Gap (months)`         = txt(t1_n3$`Gap (months)`),
+                   `N obs.`               = t1_n3$`N obs.`,
+                   `Mean true`            = t1_n3$`Mean true`,
+                   `Spearman rho (95% CI)` = t1_n3$`Spearman rho (95% CI)`,
+                   MAE                    = t1_n3$MAE,
+                   `MAE (% mean)`         = t1_n3$`MAE (% mean)`,
+                   RMSE                   = t1_n3$RMSE,
+                   `Bias % (95% CI)`      = t1_n3$`Bias % (95% CI)`,
+                   `Within 10%`           = t1_n3$`Within 10%`,
+                   `Within 25%`           = t1_n3$`Within 25%`)
+  )
+  print(as.data.frame(tabla_1))
+  write_xlsx(list(table_1 = tabla_1, n3_by_age_group = t1_n3_todas),
+             file.path(DIR_TAB, "Table_1_CV_N2_N3_ByGapLength.xlsx"))
+  cat("OK Table_1_CV_N2_N3_ByGapLength.xlsx\n")
+} else {
+  cat("MISSING: Table 1 needs Table_Paper_CV_N2_ByGapLength.xlsx (run 02) and",
+      "Table_Paper_CV_N3_ByGapLength.xlsx (run 03b).\n")
+}
+```
+
+```{r manuscript-tables}
+# Supplementary tables computed by earlier scripts, with their manuscript
+# number.
+tablas_copiadas <- tibble::tribble(
+  ~item,        ~origen,          ~fichero,                                          ~destino,                                   ~script,                                 ~content,
+  "Supplementary Table 4",   DIRS$imp_tables,  "Table_Paper_Triangulation.xlsx",                  "Supplementary_Table_4_Disruption_Tests.xlsx",              "03b_postimputation_qc.Rmd (Section E)", "Disruptions tested against the reporting-gap burden",
+  "Supplementary Table 1",   DIRS$imp_tables,  "QC_Gap_Imputation_By_Province.xlsx",              "Supplementary_Table_1_N3_Coverage_By_Province.xlsx",    "03_structural_gap_imputation.Rmd",      "Coverage of structural gap imputation (N3) by province",
+  "Supplementary Table 5",   DIRS$imp_tables,  "Table_CV_N3_vs_LinearInterp_AllGapLengths.xlsx",  "Supplementary_Table_5_N3_vs_Linear_Interpolation.xlsx", "03c_robustness_checks.Rmd (Section A)", "N3 versus linear interpolation and simple substitutes, by gap length"
+)
+# Tables behind numbers quoted in the Results that are not manuscript tables,
+# copied here so that every number of the text is in 04_paper/tables/.
+tablas_numeros <- tibble::tribble(
+  ~item,                                       ~origen,          ~fichero,                                   ~destino,                                       ~script,                                  ~quoted,
+  "Voronoi validation (Results)",              DIRS$qc_tables,   "Table_Voronoi_Metrics.xlsx",               "Numbers_Voronoi_Validation_By_Province.xlsx",  "02_qc_validation.Rmd (Section E)",       "Results (Data completeness): Spearman rho with official populations; national median facility error and its range across provinces",
+  "Voronoi footprint (Results)",               DIRS$qc_tables,   "Table_Paper_Voronoi_Footprint.xlsx",       "Numbers_Voronoi_Footprint_By_District.xlsx",   "03c_robustness_checks.Rmd (Section B)",  "Results (Data completeness): % of national N3 cases on a Voronoi denominator (printed by 03c) and the largest district share",
+  "N2 cross-validation by province (Results)", DIRS$qc_tables,   "Table_CV_FullPipeline_By_Province.xlsx",   "Numbers_CV_N2_By_Province.xlsx",               "02_qc_validation.Rmd (Section D)",       "Results (Validation and anomaly screening): N2 accuracy consistent across provinces",
+  "N2 cross-validation by season (Results)",   DIRS$qc_tables,   "Table_CV_FullPipeline_By_Season.xlsx",     "Numbers_CV_N2_By_Season.xlsx",                 "02_qc_validation.Rmd (Section D4)",      "Results (Validation and anomaly screening): N2 accuracy consistent across seasons",
+  "Seasonality of gap onsets (Suppl. Note 2)", DIRS$imp_tables, "Table_Triangulation_Seasonality_Onsets.xlsx", "Numbers_Seasonality_Gap_Onsets.xlsx",     "03b_postimputation_qc.Rmd (E5f)",        "Supplementary Note 2: structural-gap onsets outside Cabo Delgado in December-April, against the share expected if evenly spread"
+)
+
+# Supplementary_Table files that are not in the index are removed, so the
+# folder matches it.
+sobrantes <- list.files(DIR_TAB, pattern = "^Supplementary_Table_[0-9]+_.*\\.xlsx$", full.names = TRUE)
+sobrantes <- setdiff(basename(sobrantes), c(tablas_copiadas$destino,
+  "Supplementary_Table_7_Anomaly_Screening.xlsx", "Supplementary_Table_2_Stage_Impact.xlsx",
+  "Supplementary_Table_3_WHO_Strata_Changes.xlsx", "Supplementary_Table_6_Standard_Completeness.xlsx"))
+if (length(sobrantes)) {
+  file.remove(file.path(DIR_TAB, sobrantes))
+  cat("Removed tables that are not in the index:", paste(sobrantes, collapse = ", "), "\n")
+}
+
+for (tc in list(tablas_copiadas, tablas_numeros))
+  for (i in seq_len(nrow(tc))) {
+    f <- tc[i, ]
+    origen <- file.path(f$origen, f$fichero)
+    if (file.exists(origen)) file.copy(origen, file.path(DIR_TAB, f$destino), overwrite = TRUE)
+  }
+for (i in seq_len(nrow(tablas_numeros))) {
+  f <- tablas_numeros[i, ]
+  if (!file.exists(file.path(DIR_TAB, f$destino))) next
+  cat("\n==", f$destino, "| quoted in:", f$quoted, "\n")
+  print(as.data.frame(read_excel(file.path(DIR_TAB, f$destino))))
+}
+
+# -- Index of every manuscript item --------------------------------------------
+este <- "04_paper_figures_and_tables.Rmd"
+indice <- bind_rows(
+  tibble::tribble(
+    ~item,       ~content,                                                              ~file,                                         ~folder,  ~script,
+    "Fig. 1",  "Annual trends in data-quality metrics and corrections",              "Figure_1_Data_Quality_Trends.png",            DIR_FIG,  este,
+    "Fig. 2",  "Facility-months requiring correction, by type and province",         "Figure_2_Correction_By_Province.png",         DIR_FIG,  este,
+    "Fig. 3",  "National totals by stage; national % change cleaned to N3",              "Figure_3_National_Totals_and_PctChange.png",  DIR_FIG,  este,
+    "Fig. 4",  "District maps of the corrections by year",                           "Figure_4_District_Maps_Combined.png",         DIR_FIG,  este,
+    "Supplementary Fig. 1", "Facility timelines: N2, N3 and linear interpolation",                "Supplementary_Fig_1_Facility_Timelines_N2_N3.png",      DIR_FIG,  este,
+    "Supplementary Fig. 2", "Provincial trends in short-gap interpolation and structural gaps",  "Supplementary_Fig_2_Provincial_Trends_Gaps.png",        DIR_FIG,  este,
+    "Supplementary Fig. 3", "Cleaned versus corrected monthly cases, by province",               "Supplementary_Fig_3_Cleaned_vs_N3_By_Province.png",         DIR_FIG,  este,
+    "Supplementary Fig. 4", "Percentage change in cases, cleaned to N3, by province",                 "Supplementary_Fig_4_PctChange_By_Province.png",         DIR_FIG,  este,
+    "Supplementary Fig. 5", "Annual incidence maps at N1, N2 and N3",                             "Supplementary_Fig_5_Map_Annual_Incidence_N1_N2_N3.png", DIR_FIG,  este,
+    "Supplementary Fig. 6", "Screening of anomalous reported values",                             "Supplementary_Fig_6_Anomaly_Screening.png",             DIR_FIG,  este,
+    "Table 1",   "Cross-validation by gap length, N2 and N3",                          "Table_1_CV_N2_N3_ByGapLength.xlsx",           DIR_TAB,  paste(este, "(from 02 and 03b)"),
+    "Supplementary Table 8",  "Gap taxonomy: classification and treatment of each gap type",       NA_character_,                                 NA_character_, "written by hand in the Supplementary Information",
+    "Supplementary Table 7",  "Screening of anomalous reported values",                             "Supplementary_Table_7_Anomaly_Screening.xlsx",             DIR_TAB,  este,
+    "Supplementary Table 2",  "Impact of each correction stage on annual incidence",                "Supplementary_Table_2_Stage_Impact.xlsx",             DIR_TAB,  este,
+    "Supplementary Table 3",  "District-years that moved to another WHO incidence stratum",         "Supplementary_Table_3_WHO_Strata_Changes.xlsx",            DIR_TAB,  este,
+    "Supplementary Table 6",  "Corrected series (N3) versus the standard completeness adjustment",  "Supplementary_Table_6_Standard_Completeness.xlsx",     DIR_TAB,  este,
+    "Plausibility test for short zeros (Results; Supplementary Note 1)", "Zero-test sensitivity and counts quoted in the text", "Numbers_ZeroTest_Sensitivity.xlsx", DIR_TAB, este,
+    "C > TE (Results)", "Numbers on records with C > TE",                                   "Numbers_C_greater_than_TE.xlsx",  DIR_TAB,  este,
+    "Other counts in the Results", "Other counts quoted in the text (coordinates, gaps, consultations, N3 by district)", "Numbers_Results_Text_Counts.xlsx", DIR_TAB, este,
+    "C > TE kept (Results)", "Sensitivity: C > TE records kept with TE = C", "Numbers_Sensitivity_C_greater_than_TE_kept.xlsx", DIR_TAB, este,
+    "Fig. 3b peaks (Results)", "Where the peaks of the national correction come from", "Numbers_Results_Peaks_National_Correction.xlsx", DIR_TAB, este,
+    "Provincial % change (Results)", "Cleaned to N3 % change by province, whole period and monthly", "Numbers_Provincial_PctChange.xlsx", DIR_TAB, este,
+    "Cleaned vs reported (Results)", "Correction against cases as reported, before the C > TE rule", "Numbers_Cleaned_vs_Reported.xlsx", DIR_TAB, este),
+  tablas_copiadas %>% transmute(item, content, file = destino,
+                                folder = DIR_TAB, script = paste(script, "-> copied by", este)),
+  tablas_numeros %>% transmute(item, content = quoted, file = destino,
+                               folder = DIR_TAB, script = paste(script, "-> copied by", este))
+) %>%
+  mutate(found = ifelse(is.na(file), NA, file.exists(file.path(folder, file))))
+ORDEN <- c(paste0("Fig. ", 1:4), paste0("Supplementary Fig. ", 1:6), "Table 1", paste0("Supplementary Table ", 1:8),
+           "Plausibility test for short zeros (Results; Supplementary Note 1)", "C > TE (Results)",
+           "Other counts in the Results", "C > TE kept (Results)", "Fig. 3b peaks (Results)", "Provincial % change (Results)", "Cleaned vs reported (Results)", tablas_numeros$item)
+indice <- indice %>% arrange(match(item, ORDEN))
+
+# Likewise for Supplementary_Fig files that are not in the index.
+figs_actuales <- indice$file[grepl("^(Fig\\.|Supplementary Fig)", indice$item)]
+figs_sobrantes <- list.files(DIR_FIG, pattern = "^Supplementary_Fig_[0-9]+_")
+figs_sobrantes <- figs_sobrantes[!sub("\\.(png|pdf)$", ".png", figs_sobrantes) %in% figs_actuales]
+if (length(figs_sobrantes)) {
+  file.remove(file.path(DIR_FIG, figs_sobrantes))
+  cat("Removed figures that are not in the index:", paste(figs_sobrantes, collapse = ", "), "\n")
+}
+
+write_xlsx(indice, file.path(DIRS$paper, "Paper_items_index.xlsx"))
+knitr::kable(indice %>% select(item, file, found, script))
+faltan <- indice %>% filter(found %in% FALSE)
+if (nrow(faltan)) {
+  cat("\nMISSING ITEMS (run the script named):\n")
+  for (i in seq_len(nrow(faltan))) cat("  -", faltan$item[i], ":", faltan$file[i], "-", faltan$script[i], "\n")
+} else cat("\nEvery manuscript item is in", DIRS$paper, "\n")
+```
+
+```{r wrap-up}
+cat("\n--- Manuscript figures and tables complete ---\n")
+cat("Figures:", DIR_FIG, "\n")
+cat("Tables: ", DIR_TAB, "\n")
+cat("Index:  ", file.path(DIRS$paper, "Paper_items_index.xlsx"), "\n")
+```
+
+---
+
+## Session info
+
+```{r session-info}
+sessionInfo()
+
+# Versions of R and of the packages named in the Methods, as a second sheet of
+# Paper_items_index.xlsx.
+paquetes_metodos <- c("zoo", "MASS", "sf", "deldir", "raster", "exactextractr",
+                      "ggplot2", "dplyr")
+versiones <- tibble::tibble(
+  software = c("R", paquetes_metodos),
+  version  = c(paste(R.version$major, R.version$minor, sep = "."),
+               vapply(paquetes_metodos, function(p)
+                 if (requireNamespace(p, quietly = TRUE))
+                   as.character(utils::packageVersion(p)) else NA_character_,
+                 character(1))))
+print(as.data.frame(versiones))
+write_xlsx(list(items = indice, software = versiones),
+           file.path(DIRS$paper, "Paper_items_index.xlsx"))
+```

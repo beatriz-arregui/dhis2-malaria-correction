@@ -1,0 +1,636 @@
+---
+title: "Malaria Incidence Pipeline — Step 01: Main Pipeline"
+subtitle: "01_incidence_pipeline.Rmd"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+## Overview
+
+Main incidence calculation pipeline. Reads cleaned DHIS2 data, applies the
+positivity adjustment (N1) and the gap detection and the zero test with
+interpolation (N2; negative binomial test), joins populations (official, with Voronoi as fallback), and writes
+monthly and annual incidence at facility (US), district and provincial level.
+
+**Prerequisites:** `00_prepare_databases.Rmd` must have been run (it writes
+`df_final_actualizada.xlsx`, `df_poblaciones_clean.xlsx`,
+`df_poblaciones_district_clean.xlsx` and `GPS_data.xlsx`).
+
+**Voronoi populations** (Section 6) are computed by `run_voronoi_pipeline()`,
+defined in `00b_voronoi_populations.Rmd`, which this script sources. The result
+is saved and reused on later runs as long as its inputs have not changed; the
+first run, or a run after new data, takes 10-20 minutes. Set
+`RECALCULAR_VORONOI <- TRUE` in the config chunk below to force it.
+
+**Outputs** (written to `<ruta_salida>/01_pipeline/`):
+
+- `df_incidencia_us_mensual_ajust.xlsx`
+- `df_incidencia_anual_us_adjust.xlsx`
+- `df_incidencia_distrito_2017-2025.xlsx`
+- `df_incidencia_anual_distrito_2017-2025.xlsx`
+- `df_incidencia_provincia_2017-2025.xlsx`
+- `df_incidencia_anual_provincia_2017-2025.xlsx`
+
+**Intermediates** (written to `<ruta_salida>/intermediates/`), read by the
+later steps so that each of them can run on its own:
+
+- `df_processed.rds` — the facility-month panel with N1, N2 and every flag
+- `poblacion_us_anual.rds` — the population used for each facility-year
+- `df_cases_anual_GPS.xlsx` — the input of the Voronoi step
+- `voronoi_data_2017_2025_completo.xlsx` — Voronoi populations
+
+---
+
+## 0 — Libraries and configuration
+
+```{r libraries-config}
+source("functions.R")
+
+library(readxl)
+library(writexl)
+
+# =============================================================================
+# CONFIGURATION -- EDIT THE PATHS BELOW BEFORE RUNNING THIS SCRIPT.
+# They are the only machine-specific settings in this file; everything else
+# is derived from them.
+# =============================================================================
+
+# Base directory holding the cleaned inputs from 00_prepare_databases.Rmd
+# (the same ruta_salida as in 00). All outputs are written to subfolders of it.
+ruta_salida <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/Bases_definitivas"
+
+# Full path to 00b_voronoi_populations.Rmd, which this script sources.
+ruta_00b <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/00b_voronoi_populations.Rmd"
+
+# National boundary shapefile and WorldPop raster folder, used by the Voronoi
+# population pipeline.
+ruta_boundary <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Mapas nivel 0 1/moz_admbnda_adm0_ine_20190607.shp"
+ruta_worldpop <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Mapas nivel 0 1/"
+
+# The Voronoi populations are recomputed automatically when their input
+# changes; TRUE forces a recomputation (10-20 minutes).
+RECALCULAR_VORONOI <- FALSE
+
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+exigir_fichero(ruta_00b, "00b_voronoi_populations.Rmd", "set ruta_00b in the config chunk")
+
+# Create the output subdirectories under ruta_salida.
+DIRS <- make_output_dirs(ruta_salida)
+
+# Years covered by the Voronoi population estimates.
+ANOS_VORONOI <- ANO_INICIO:ANO_FIN_DATOS
+```
+
+---
+
+## 1 — Load data
+
+```{r load-data}
+for (f in c("df_final_actualizada.xlsx", "GPS_data.xlsx", "df_poblaciones_clean.xlsx",
+            "df_poblaciones_district_clean.xlsx"))
+  exigir_fichero(file.path(ruta_salida, f), f, "run 00_prepare_databases.Rmd first")
+
+df_final_actualizada        <- read_excel(file.path(ruta_salida, "df_final_actualizada.xlsx"))
+GPS_data                    <- read_excel(file.path(ruta_salida, "GPS_data.xlsx"))
+df_poblaciones_clean        <- read_excel(file.path(ruta_salida, "df_poblaciones_clean.xlsx"))
+df_poblaciones_district_clean <- read_excel(file.path(ruta_salida, "df_poblaciones_district_clean.xlsx"))
+
+cat("Loaded df_final_actualizada:", nrow(df_final_actualizada), "rows\n")
+
+# One GPS row per facility is what every join below assumes. A duplicated
+# facility would duplicate its rows, and its cases, in the facility tables.
+gps_dup <- GPS_data %>% count(US, Distrito, Provincia) %>% filter(n > 1)
+if (nrow(gps_dup) > 0)
+  stop(nrow(gps_dup), " facilities have more than one row in GPS_data.xlsx ",
+       "(e.g. ", paste(head(gps_dup$US, 3), collapse = ", "), "). ",
+       "Re-run 00_prepare_databases.Rmd, which keeps one row per facility.",
+       call. = FALSE)
+```
+
+---
+
+## 2 — Initial cleaning
+
+### 2a — Remove US where every variable is 0 across all months
+
+Only the study years (up to `MAX_ANO`) count: a facility whose first report
+is in the partial year after it (9 facilities opened in January-February 2026)
+is removed, since it contributes nothing to 2017-`MAX_ANO`.
+
+```{r clean-remove-zeros}
+df <- df_final_actualizada %>%
+  group_by(US, Distrito, Provincia) %>%
+  filter(any(as.integer(as.character(Ano)) <= MAX_ANO &
+               (NCm != 0 | Cm != 0 | TRm != 0 | TEm != 0 |
+                NCM != 0 | CM != 0 | TRM != 0 | TEM != 0), na.rm = TRUE)) %>%
+  ungroup()
+```
+
+### 2b — Flag logical violations (confirmed > tested)
+
+`cambio_*` marks months with treatments but no recorded case
+(TR > 0, C = 0, NC = 0). It is a flag only, used by Fig. 1 (04); case counts are left as reported (see 2d).
+
+```{r clean-flag-violations}
+df <- df %>%
+  mutate(
+    violacion_m       = Cm  > TEm,
+    violacion_M       = CM  > TEM,
+    cambio_m          = (NCm + Cm  == 0 & TRm > 0),
+    cambio_M          = (NCM + CM  == 0 & TRM > 0),
+    exceso_tratados_m = TRm > NCm + Cm,
+    exceso_tratados_M = TRM > NCM + CM
+  )
+```
+
+### 2c — Fix violations: zero out affected month variables
+
+The zeroed months become zero-reporting months, so they enter gap detection
+and the zero test of N2 like any month with nothing reported. `violacion_*`
+(Section 2b) is kept in the panel and `C_descartado_*` keeps the confirmed
+cases that were discarded, so that 04 (section "Results (Cumulative impact of the correction stages)") can report how
+many months and cases this rule affects and where they end up.
+
+```{r clean-fix-violations}
+df <- df %>%
+  mutate(
+    C_descartado_m = ifelse(coalesce(violacion_m, FALSE), Cm, 0),
+    C_descartado_M = ifelse(coalesce(violacion_M, FALSE), CM, 0),
+    across(c(TEm, TRm, Cm, NCm), ~ifelse(violacion_m, 0, .)),
+    across(c(TEM, TRM, CM, NCM), ~ifelse(violacion_M, 0, .))
+  )
+```
+
+### 2d — Treated but no recorded case (TR > 0, C = 0, NC = 0)
+
+Case counts are left as reported: a treatment is not a diagnosis, and the
+month's own positivity is zero (tests done, none positive) or undefined (no
+tests):
+
+- **TE > 0**: positivity is 0, so N1 = 0, kept as a zero.
+- **TE = 0**: N1 = 0, as for any month without tests; the zero test of N2
+  (Section 4) decides whether it is plausible or is interpolated.
+
+---
+
+## 3 — Calculate N1
+
+**Formula (WHO):** `N1 = C + P × TPR`, with `TPR = C / TE` and
+presumed cases
+
+- if TR > C + NC: P = TR − C
+- if TR ≤ C + NC: P = NC
+
+When nobody was tested (TE = 0) there is no positivity to apply: N1 = 0 and
+the zero test of Section 4 decides whether the zero is plausible or is
+interpolated in N2. When patients were tested but none was positive
+(TE > 0, C = 0), positivity is 0 and N1 = 0.
+
+### 3a — Treatment counts limited to patients tested or diagnosed
+
+A recorded TR enters N1 through P = TR − C, so a mistyped TR (e.g. 54,614
+treatments with 136 tests) inflates N1 directly. Every treated patient should
+have been either tested (TE) or diagnosed clinically (NC), so TE + NC is the
+largest number of treated patients the malaria register itself can account
+for:
+
+1. TR ≤ C + NC: P = NC.
+2. C + NC < TR ≤ TE + NC: P = TR − C (WHO formula).
+3. TR > TE + NC: the TR used for P is TE + NC, so P = TE + NC − C.
+
+This is a consistency rule on the malaria register, like C ≤ TE in Section 2;
+it does not use the outpatient consultations, whose recording is not
+standardised across facilities. TR itself is not modified (the QC flags of
+Section 2 still use it), only the value that enters P.
+
+```{r calc-n1}
+# TR used for P, for one age group: limited to TE + NC where it exceeds it.
+tr_para_P <- function(C, NC, TE, TR) {
+  corrige <- TE > 0 & TR > TE + NC
+  list(TR = ifelse(corrige, TE + NC, TR), marcado = corrige)
+}
+trm <- tr_para_P(df$Cm, df$NCm, df$TEm, df$TRm)
+trM <- tr_para_P(df$CM, df$NCM, df$TEM, df$TRM)
+
+df <- df %>%
+  mutate(
+    tr_error_m = trm$marcado,
+    tr_error_M = trM$marcado,
+    TRm_n1 = trm$TR,    # TR used for P
+    TRM_n1 = trM$TR,
+    N1m = case_when(
+      Cm == 0 & TRm == 0 & NCm == 0 & TEm == 0 ~ 0,
+      TEm == 0                                  ~ 0,    # nobody tested: N2 decides (zero test)
+      TRm_n1 > (NCm + Cm) ~ Cm + ((TRm_n1 - Cm) * (Cm / TEm)),
+      TRUE                ~ Cm + (NCm * (Cm / TEm))
+    ),
+    N1M = case_when(
+      CM == 0 & TRM == 0 & NCM == 0 & TEM == 0 ~ 0,
+      TEM == 0                                  ~ 0,    # nobody tested: N2 decides (zero test)
+      TRM_n1 > (NCM + CM) ~ CM + ((TRM_n1 - CM) * (CM / TEM)),
+      TRUE                ~ CM + (NCM * (CM / TEM))
+    )
+  )
+
+# What the TR check did: months, treatments and N1 removed (uncapped N1 - N1)
+n1_sin <- function(C, NC, TR, TE) ifelse(TE > 0 & TR > NC + C, C + (TR - C) * C / TE, C + NC * C / pmax(TE, 1))
+tr_check <- bind_rows(
+  df %>% filter(tr_error_m) %>% transmute(Ano = as.integer(format(as.Date(Fecha), "%Y")), edad = "<5",
+                                          TR = TRm, TR_usado = TRm_n1, N1_quitado = n1_sin(Cm, NCm, TRm, TEm) - N1m),
+  df %>% filter(tr_error_M) %>% transmute(Ano = as.integer(format(as.Date(Fecha), "%Y")), edad = "5+",
+                                          TR = TRM, TR_usado = TRM_n1, N1_quitado = n1_sin(CM, NCM, TRM, TEM) - N1M))
+cat("TR limited to TE + NC: ", nrow(tr_check), " facility-months, ", sep = "")
+cat(format(round(sum(tr_check$N1_quitado)), big.mark = ","), "N1 cases removed\n")
+if (nrow(tr_check)) print(tr_check %>% group_by(Ano) %>%
+                            summarise(meses = n(), N1_quitado = round(sum(N1_quitado)), .groups = "drop"))
+df <- df %>% dplyr::select(-TRm_n1, -TRM_n1)
+rm(trm, trM)
+```
+
+---
+
+## 4 — Gap detection and zero test (N2)
+
+1. Gaps and edges (`detect_and_flag_gaps`).
+2. Dispersion k of the negative binomial for every facility and age group
+   (`estimar_k_nb`). Own k for series with at least 36 usable months covering all 12 calendar
+   months; otherwise the median k of the district (at least 3 facilities with
+   their own k), else of the province.
+3. Zero test and interpolation (`process_statistics`).
+
+The switches of the zero test are at the top of Section 5 of functions.R.
+
+```{r gap-detection}
+df_flagged  <- df %>%
+  group_by(Provincia, Distrito, US) %>%
+  group_modify(~detect_and_flag_gaps(.x)) %>%
+  ungroup()
+
+if (N2_DISTRIBUCION == "nbinom") df_flagged <- estimar_k_nb(df_flagged)
+cat("Zero test of N2:", N2_DISTRIBUCION, "\n")
+
+df_processed <- process_statistics(df_flagged)
+
+# The panel every later step starts from. Saved as .rds (exact, fast) so that
+# 02, 03 and 03c can each be run on their own, in a fresh R session.
+saveRDS(df_processed, file.path(DIRS$intermediates, "df_processed.rds"))
+cat("OK intermediates/df_processed.rds (", nrow(df_processed), "facility-months )\n")
+```
+
+---
+
+## 5 — Build case tables
+
+### 5a — US-level
+
+```{r cases-us}
+# construir_casos_us() (functions.R) is shared with 02_qc_validation.Rmd.
+df_cases_us <- construir_casos_us(df_processed)
+```
+
+### 5b — District-level
+
+```{r cases-district}
+df_cases_distrito <- df_processed %>%
+  group_by(Provincia, Distrito, Fecha, Ano, Mes) %>%
+  summarise(
+    Casos = safe_sum(Cm + CM + NCm + NCM),
+    N1m   = safe_sum(N1m),
+    N1M   = safe_sum(N1M),
+    N2m   = safe_sum(N2m),
+    N2M   = safe_sum(N2M),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    N1 = if_else(is.na(N1m) & is.na(N1M), NA_real_, N1m + N1M),
+    N2 = if_else(is.na(N2m) & is.na(N2M), NA_real_, N2m + N2M)
+  ) %>%
+  dplyr::select(Distrito, Provincia, Fecha, Ano, Mes,
+                Casos, N1, N2, N1m, N1M, N2m, N2M)
+```
+
+---
+
+## 6 — Voronoi population estimation
+
+```{r voronoi-auto}
+# -- 6a: Identify the facilities that were active in each year ----------------
+us_actividad <- df_cases_us %>%
+  mutate(Ano = as.numeric(Ano)) %>%
+  group_by(US, Distrito, Provincia, Ano) %>%
+  summarise(
+    total_actividad = sum(Casos + N1, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+us_vida <- us_actividad %>%
+  filter(total_actividad > 0) %>%
+  group_by(US, Distrito, Provincia) %>%
+  summarise(
+    primer_ano_activo = min(Ano),
+    ultimo_ano_activo = max(Ano),
+    .groups = "drop"
+  )
+
+df_cases_anual <- us_actividad %>%
+  left_join(us_vida, by = c("US", "Distrito", "Provincia")) %>%
+  filter(
+    !is.na(primer_ano_activo),
+    Ano >= primer_ano_activo,
+    Ano <= ultimo_ano_activo
+  ) %>%
+  left_join(
+    GPS_data %>% dplyr::select(US, Distrito, Provincia, Latitude, Longitude),
+    by = c("US", "Distrito", "Provincia")
+  ) %>%
+  rename(Annual_Cases = total_actividad) %>%
+  # Official population of each row's own year. 00 has already filled every
+  # year without an official figure (POP_FILL_METHOD), so no year rule is
+  # needed here.
+  left_join(
+    df_poblaciones_clean %>%
+      dplyr::select(US, Distrito, Provincia, dplyr::matches("^pop_\\d{4}$")) %>%
+      tidyr::pivot_longer(dplyr::matches("^pop_\\d{4}$"),
+                          names_to = "Ano_pop", values_to = "Population") %>%
+      dplyr::mutate(Ano = as.numeric(sub("pop_", "", Ano_pop)),
+                    Population = as.numeric(Population)) %>%
+      dplyr::select(-Ano_pop),
+    by = c("US", "Distrito", "Provincia", "Ano")
+  ) %>%
+dplyr::select(US, Distrito, Provincia, Ano, Annual_Cases, Population, Latitude, Longitude)
+
+cat("Facility-years included:", nrow(df_cases_anual), "\n")
+
+# -- 6b: Write the input file for the Voronoi pipeline ------------------------
+if (!dir.exists(DIRS$intermediates)) dir.create(DIRS$intermediates, recursive = TRUE)
+write_xlsx(df_cases_anual, file.path(DIRS$intermediates, "df_cases_anual_GPS.xlsx"))
+cat("OK df_cases_anual_GPS.xlsx written (pre-Voronoi)\n")
+
+# -- 6c: Call the Voronoi pipeline --------------------------------------------
+# 00b is sourced into its own environment; only run_voronoi_pipeline() is
+# taken from it.
+env_00b <- new.env()
+source_rmd_chunks(ruta_00b, envir = env_00b)   # functions.R
+run_voronoi_pipeline <- env_00b$run_voronoi_pipeline
+
+# Reused from disk when computed earlier from these same inputs; recomputed
+# otherwise, or always if RECALCULAR_VORONOI is TRUE (config chunk).
+voronoi_raw <- run_voronoi_pipeline(
+  ruta_inputs   = DIRS$intermediates,
+  ruta_salida   = DIRS$intermediates,
+  ruta_boundary = ruta_boundary,
+  ruta_worldpop = ruta_worldpop,
+  anos          = ANOS_VORONOI,
+  force_rerun   = RECALCULAR_VORONOI
+)
+
+cat("Voronoi pipeline complete:", nrow(voronoi_raw), "rows\n")
+```
+
+---
+
+## 7 — Join populations and calculate incidence
+
+### 7a — US level (Official population first, Voronoi as fallback)
+
+```{r incidence-us}
+# -- Step 1: Official populations, one row per facility and year --------------
+df_pop_official <- poblacion_larga(df_poblaciones_clean,
+                                   claves  = c("US", "Distrito", "Provincia"),
+                                   prefijo = "pop_") %>%
+  rename(pop_official_year = Population)
+
+# -- Step 2: Join Voronoi + official populations -------------------------------
+df_poblaciones_voronoi_full <- voronoi_raw %>%
+  dplyr::select(Provincia, Distrito, US, Ano,
+                population_voronoi, population_definitiva) %>%
+  # Official population for the exact year of this row (a year after the last
+  # one in the population file takes the last one).
+  unir_poblacion_anual(df_pop_official, by = c("US", "Distrito", "Provincia")) %>%
+  mutate(
+    # A population of 0 means "no official figure available" and is treated
+    # exactly like NA, for every facility-year: a zero denominator cannot
+    # produce an incidence rate, so the Voronoi estimate is used instead.
+    pop_official_valid = !is.na(pop_official_year) & pop_official_year > 0,
+    pop_voronoi_valid   = !is.na(population_definitiva) & population_definitiva > 0,
+
+    Population_Used = case_when(
+      pop_official_valid ~ pop_official_year,
+      pop_voronoi_valid  ~ population_definitiva,
+      TRUE               ~ NA_real_
+    ),
+    Population_Source = case_when(
+      pop_official_valid ~ "Official",
+      pop_voronoi_valid  ~ "Voronoi",
+      TRUE               ~ "Missing"
+    )
+  ) %>%
+  dplyr::select(Provincia, Distrito, US, Ano, Population_Used, Population_Source)
+
+cat("Population sources summary:\n")
+print(table(df_poblaciones_voronoi_full$Population_Source, useNA = "ifany"))
+
+# Read by 03_structural_gap_imputation.Rmd for the N3 facility incidence.
+saveRDS(df_poblaciones_voronoi_full,
+        file.path(DIRS$intermediates, "poblacion_us_anual.rds"))
+
+# -- Step 3: Join populations to case data ----------------------------------
+df_cases_pops_us <- df_cases_us %>%
+  mutate(Ano = as.numeric(Ano)) %>%
+  left_join(
+    df_poblaciones_voronoi_full,
+    by = c("Provincia", "Distrito", "US", "Ano")
+  ) %>%
+  mutate(across(c(Casos, N1, N2), as.numeric))
+
+# -- Step 4: Calculate monthly US incidence --------------------------------
+df_incidencia_mensual_us_adjust <- df_cases_pops_us %>%
+  group_by(US, Distrito, Provincia, Ano, Mes) %>%
+  summarise(
+    `Monthly Cases` = sum(Casos, na.rm = TRUE),
+    N1              = sum(N1,    na.rm = TRUE),
+    N2_adj          = if (all(is.na(N2))) NA_real_ else sum(N2, na.rm = TRUE),
+    Population      = first(Population_Used),
+    Population_Source = first(Population_Source),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Adjusted_Monthly_Cases              = N2_adj,
+    Monthly_Incidence_per_1000          = if_else(!is.na(Population) & Population > 0,
+      (`Monthly Cases` * 1000) / Population, NA_real_),
+    Adjusted_Monthly_Incidence_per_1000 = if_else(!is.na(Population) & Population > 0 & !is.na(N2_adj),
+      (N2_adj * 1000) / Population, NA_real_)
+  ) %>%
+  dplyr::select(-N2_adj) %>%
+  filter(!is.na(Population), Population > 0)
+
+cat("Monthly US records with valid population:", nrow(df_incidencia_mensual_us_adjust), "\n")
+cat("  From Official sources:", sum(df_incidencia_mensual_us_adjust$Population_Source == "Official"), "\n")
+cat("  From Voronoi fallback:", sum(df_incidencia_mensual_us_adjust$Population_Source == "Voronoi"), "\n")
+
+write_xlsx(df_incidencia_mensual_us_adjust,
+           file.path(DIRS$pipeline, "df_incidencia_us_mensual_ajust.xlsx"))
+cat("OK df_incidencia_us_mensual_ajust.xlsx\n")
+
+# -- Step 5: Calculate annual US incidence ----------------------------------
+df_incidencia_anual_us_adjust <- df_incidencia_mensual_us_adjust %>%
+  group_by(US, Distrito, Provincia, Ano) %>%
+  summarise(
+    `Annual Cases`        = sum(`Monthly Cases`, na.rm = TRUE),
+    N1                    = sum(N1,              na.rm = TRUE),
+    Adjusted_Annual_Cases = if (all(is.na(Adjusted_Monthly_Cases))) NA_real_
+                            else sum(Adjusted_Monthly_Cases, na.rm = TRUE),
+    Population            = first(na.omit(Population)),
+    Population_Source     = first(Population_Source),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Annual_Incidence_per_1000          = if_else(!is.na(Population) & Population > 0,
+      (`Annual Cases` * 1000) / Population, NA_real_),
+    Adjusted_Annual_Incidence_per_1000 = if_else(!is.na(Population) & Population > 0 & !is.na(Adjusted_Annual_Cases),
+      (Adjusted_Annual_Cases * 1000) / Population, NA_real_)
+  )
+
+cat("Annual US records with valid population:", nrow(df_incidencia_anual_us_adjust), "\n")
+cat("  From Official sources:", sum(df_incidencia_anual_us_adjust$Population_Source == "Official"), "\n")
+cat("  From Voronoi fallback:", sum(df_incidencia_anual_us_adjust$Population_Source == "Voronoi"), "\n")
+
+write_xlsx(df_incidencia_anual_us_adjust,
+           file.path(DIRS$pipeline, "df_incidencia_anual_us_adjust.xlsx"))
+cat("OK df_incidencia_anual_us_adjust.xlsx\n")
+```
+
+### 7b — District level (census populations)
+
+```{r validate-poblaciones-cols}
+stopifnot(
+  "df_poblaciones_district_clean must contain columns 'Province' and 'District'." =
+    all(c("Province", "District") %in% names(df_poblaciones_district_clean))
+)
+```
+
+```{r incidence-district}
+# District census population for each district-year (functions.R).
+pob_distrito_larga <- poblacion_larga(df_poblaciones_district_clean,
+                                      claves = c("Province", "District"))
+
+df_cases_pops_district <- df_cases_distrito %>%
+  unir_poblacion_anual(pob_distrito_larga,
+                       by = c("Provincia" = "Province", "Distrito" = "District")) %>%
+  mutate(across(c(Casos, N1, N2), as.numeric))
+
+# Monthly district incidence
+df_incidencia_mensual_distrito <- df_cases_pops_district %>%
+  group_by(Distrito, Provincia, Ano, Mes) %>%
+  mutate(
+    Population = if_else(Population == 0 | is.na(Population), NA_real_, Population)
+  ) %>%
+  filter(!is.na(Population)) %>%
+  summarise(
+    `Monthly Cases` = sum(Casos, na.rm = TRUE),
+    N1              = sum(N1,    na.rm = TRUE),
+    N2_adj          = if (all(is.na(N2))) NA_real_ else sum(N2, na.rm = TRUE),
+    Population      = first(Population),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Adjusted_Monthly_Cases              = N2_adj,
+    Monthly_Incidence_per_1000          = if_else(!is.na(Population),
+      (`Monthly Cases` * 1000) / Population, NA_real_),
+    Adjusted_Monthly_Incidence_per_1000 = if_else(!is.na(Population) & !is.na(N2_adj),
+      (N2_adj * 1000) / Population, NA_real_)
+  ) %>%
+  dplyr::select(-N2_adj)
+
+write_xlsx(df_incidencia_mensual_distrito,
+           file.path(DIRS$pipeline, "df_incidencia_distrito_2017-2025.xlsx"))
+cat("OK df_incidencia_distrito_2017-2025.xlsx\n")
+
+# Annual district incidence
+df_incidencia_anual_distrito <- df_incidencia_mensual_distrito %>%
+  group_by(Distrito, Provincia, Ano) %>%
+  summarise(
+    `Annual Cases`        = sum(`Monthly Cases`, na.rm = TRUE),
+    N1                    = sum(N1,              na.rm = TRUE),
+    Adjusted_Annual_Cases = if (all(is.na(Adjusted_Monthly_Cases))) NA_real_
+                            else sum(Adjusted_Monthly_Cases, na.rm = TRUE),
+    Population            = first(na.omit(Population)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Annual_Incidence_per_1000          = if_else(!is.na(Population),
+      (`Annual Cases` * 1000) / Population, NA_real_),
+    Adjusted_Annual_Incidence_per_1000 = if_else(!is.na(Population) & !is.na(Adjusted_Annual_Cases),
+      (Adjusted_Annual_Cases * 1000) / Population, NA_real_)
+  )
+
+write_xlsx(df_incidencia_anual_distrito,
+           file.path(DIRS$pipeline, "df_incidencia_anual_distrito_2017-2025.xlsx"))
+cat("OK df_incidencia_anual_distrito_2017-2025.xlsx\n")
+```
+
+### 7c — Provincial level
+
+```{r incidence-province}
+# Built from the district table above, so a province's cases and its
+# population always come from the same set of districts (those with a census
+# population). The N3 province tables in 03 are built the same way.
+df_incidencia_mensual_provincia <- df_incidencia_mensual_distrito %>%
+  group_by(Provincia, Ano, Mes) %>%
+  summarise(
+    Monthly_Cases          = sum(`Monthly Cases`, na.rm = TRUE),
+    N1                     = sum(N1,              na.rm = TRUE),
+    Population             = sum(Population,      na.rm = TRUE),
+    Adjusted_Monthly_Cases = if (all(is.na(Adjusted_Monthly_Cases))) NA_real_
+                             else sum(Adjusted_Monthly_Cases, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Monthly_Incidence_per_1000          = (Monthly_Cases * 1000) / Population,
+    Adjusted_Monthly_Incidence_per_1000 = if_else(!is.na(Adjusted_Monthly_Cases),
+      (Adjusted_Monthly_Cases * 1000) / Population, NA_real_)
+  )
+
+write_xlsx(df_incidencia_mensual_provincia,
+           file.path(DIRS$pipeline, "df_incidencia_provincia_2017-2025.xlsx"))
+cat("OK df_incidencia_provincia_2017-2025.xlsx\n")
+
+df_incidencia_anual_provincia <- df_incidencia_mensual_provincia %>%
+  group_by(Provincia, Ano) %>%
+  summarise(
+    `Annual Cases`        = sum(Monthly_Cases,         na.rm = TRUE),
+    N1                    = sum(N1,                    na.rm = TRUE),
+    Adjusted_Annual_Cases = if (all(is.na(Adjusted_Monthly_Cases))) NA_real_
+                            else sum(Adjusted_Monthly_Cases, na.rm = TRUE),
+    Population            = first(na.omit(Population)),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Annual_Incidence_per_1000          = if_else(!is.na(Population),
+      (`Annual Cases` * 1000) / Population, NA_real_),
+    Adjusted_Annual_Incidence_per_1000 = if_else(!is.na(Population) & !is.na(Adjusted_Annual_Cases),
+      (Adjusted_Annual_Cases * 1000) / Population, NA_real_)
+  )
+
+write_xlsx(df_incidencia_anual_provincia,
+           file.path(DIRS$pipeline, "df_incidencia_anual_provincia_2017-2025.xlsx"))
+cat("OK df_incidencia_anual_provincia_2017-2025.xlsx\n")
+```
+
+```{r wrap-up}
+cat("\n--- Pipeline complete ---\n")
+cat("Main outputs: ", DIRS$pipeline, "\n")
+cat("Intermediates:", DIRS$intermediates, "\n")
+```

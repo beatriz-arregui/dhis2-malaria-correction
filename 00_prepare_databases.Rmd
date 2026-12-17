@@ -1,0 +1,1106 @@
+---
+title: "Malaria Incidence Pipeline — Step 00: Preparing Databases"
+subtitle: "00_prepare_databases.Rmd"
+author: "Beatriz Arregui-Gallego"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE)
+```
+
+## Overview
+
+Prepares and standardises all raw input databases for the malaria incidence
+pipeline. Run this script before `01_incidence_pipeline.Rmd`, and again
+whenever a raw input file changes.
+
+**Inputs:** the raw files whose paths are set in the config chunk (Section 1).
+
+**Outputs** (written to `ruta_salida`):
+
+- `df_final_actualizada.xlsx` — cleaned, deduplicated DHIS2 case data
+- `df_poblaciones_clean.xlsx` — cleaned facility-level population estimates
+- `df_poblaciones_district_clean.xlsx` — district populations, one column per year
+- `GPS_data.xlsx` — cleaned, validated GPS coordinates
+- `df_poblaciones_us_reales.xlsx`, `Table_GPS_Distance_Validation.xlsx`,
+  `GPS_fuera_de_poligonos.xlsx` — official facility populations and GPS
+  checks, to be reviewed by hand
+
+---
+
+## 0 — Libraries
+
+Shared helpers (`preprocess_text()`, the recode tables, ...) come from
+`functions.R`, which must sit in the same folder as this script.
+
+```{r libraries}
+source("functions.R")
+
+library(readxl)
+library(writexl)
+library(lubridate)
+library(sf)
+```
+
+---
+
+## 1 — Configuration
+
+Edit the paths below before running.
+
+```{r config}
+# =============================================================================
+# CONFIGURATION -- EDIT THE PATHS BELOW BEFORE RUNNING THIS SCRIPT.
+# Every path in this chunk is machine-specific.
+# =============================================================================
+
+# ── Output directory ──────────────────────────────────────────────────────────
+# Every later script (01-04) reads from and writes under this folder, so the
+# same path goes in the config chunk of each of them.
+ruta_salida <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/Bases_definitivas"
+
+# ── Input files ───────────────────────────────────────────────────────────────
+ruta_incidencia_historica  <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/df_combinado.xlsx"
+ruta_poblaciones_us        <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/US_Mozambique_clean.xlsx"
+ruta_poblaciones_distrito  <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/population_district.xlsx"
+# One file with every coordinate and its source (sheet "gps").
+ruta_gps                   <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/GPS_US_Mozambique.xlsx"
+ruta_nueva_base            <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Dados_PNCM_16_03_2026.xls"
+ruta_shapefile             <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Mapas nivel 0 1/moz_admbnda_adm2_ine_20190607.shp"
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+dir.create(ruta_salida, showWarnings = FALSE, recursive = TRUE)
+
+# Every raw input is checked up front, so a wrong path fails here with a clear
+# message instead of halfway through the script.
+exigir_fichero(ruta_incidencia_historica, "historical DHIS2 export",  "set ruta_incidencia_historica in the config chunk")
+exigir_fichero(ruta_nueva_base,           "new PNCM base (3 sheets)", "set ruta_nueva_base in the config chunk")
+exigir_fichero(ruta_poblaciones_us,       "facility population file", "set ruta_poblaciones_us in the config chunk")
+exigir_fichero(ruta_poblaciones_distrito, "district population file", "set ruta_poblaciones_distrito in the config chunk")
+exigir_fichero(ruta_gps,                  "GPS coordinates",          "set ruta_gps in the config chunk")
+exigir_fichero(ruta_shapefile,            "district shapefile (ADM2)","set ruta_shapefile in the config chunk")
+```
+
+---
+
+## 2 — Helper functions used only here
+
+```{r helpers}
+# Normalise text aggressively (strips all non-letters) — used for spatial matching
+preprocess_strict <- function(x) {
+  x %>% tolower() %>% gsub("[^a-z]", "", .) %>% trimws()
+}
+
+# Apply rowSums over selected columns that exist in df
+sum_columns <- function(df, cols) {
+  existing <- cols[cols %in% names(df)]
+  if (length(existing) == 0) return(rep(0, nrow(df)))
+  rowSums(df[, existing, drop = FALSE], na.rm = TRUE)
+}
+```
+
+---
+
+## 3 — Standardisation lookup tables
+
+These dictionaries map non-canonical facility / district / province names to the
+canonical form used throughout the pipeline. They are applied to **every**
+source of data.
+
+```{r lookup-tables}
+# ── US (health facility) name mappings ───────────────────────────────────────
+us_mappings <- list(
+  "cs malhapsene"                         = "cs malhampsene",
+  "cs 3 fevereiro"                        = "cs 3 de fevereiro",
+  "cs balicholo"                          = "cs balichocho",
+  "cs bagamoio"                           = "cs bagamoyo",
+  "cs alto mae"                           = "cs alto-mae",
+  "cs amambos"                            = "cs amabos",
+  "cs beia-peia"                          = "cs beia peia",
+  "cs bloco nove"                         = "cs bloco 9",
+  "cs campoane"                           = "cs campone",
+  "cs carmelo"                            = "hospital carmelo",
+  "cs celula mussavene"                   = "cs mussavene",
+  "cs chibondzane"                        = "cs chibonzane",
+  "cs chibucutso"                         = "cs chibuctso",
+  "cs chichongue"                         = "cs chichong",
+  "cs chiguaja"                           = "cs chiguadja",
+  "cs chilaulane"                         = "cs chilaulene",
+  "cs chinde - sede"                      = "cs chinde sede",
+  "cs chiulugo"                           = "cs chilugo",
+  "cs chivonguene"                        = "cs chivongoene",
+  "cs cholue"                             = "cs choulue",
+  "cs cidade de chokwe"                   = "cs chokwe",
+  "cs combomune"                          = "cs combumune estacion",
+  "cs corumane"                           = "cs corrumana",
+  "cs dangalenga"                         = "cs dengalenga",
+  "cs dengoine"                           = "cs deguine",
+  "cs dibinduane"                         = "cs divinduane",
+  "cs divine"                             = "cs divinhe",
+  "cs djodjo"                             = "cs jojo",
+  "cs divina misercodia s. m. do cenaculo"= "cs dmms cenaculo",
+  "cs dondo"                              = "cs dondo sede",
+  "cs entre-lagos"                        = "cs entre - lagos",
+  "cs gazuzu"                             = "cs cazuzu",
+  "cs ger-ger (covo)"                     = "cs ger ger",
+  "cs guara-guara"                        = "cs guara - guara",
+  "cs gumbalatsai"                        = "cs gumbalansai",
+  "cs hindanne"                           = "cs hindane",
+  "cs hoode"                              = "cs hode",
+  "cs incoluane"                          = "cs incoloane",
+  "cs inguri"                             = "cs ingur",
+  "cs inhaca"                             = "cs inhaka",
+  "cs inhassunge-sede"                    = "cs inhassunge sede",
+  "cs julius nyerere"                     = "cs julis nyerere",
+  "cs kulula"                             = "cs khulula",
+  "cs kumulike"                           = "cs kumulique",
+  "cs lagoa phati"                        = "cs lagoa pat",
+  "cs ligonha (mucoroge)"                 = "cs mucoroge",
+  "cs lingano"                            = "cs lingamo",
+  "cs lipale"                             = "cs lipali",
+  "cs lipuzia"                            = "cs lipusia",
+  "cs lugela-sede"                        = "cs lugela sede",
+  "cs lulimile"                           = "cs lulumile",
+  "cs lumbe"                              = "cs lumbi",
+  "cs m. mascarenha"                      = "cs mang mascarenhas",
+  "cs macarorocho"                        = "cs macorococho",
+  "cs machanga"                           = "cs machanga sede",
+  "cs machumane"                          = "cs machomane",
+  "cs macurrungo"                         = "cs macurungo",
+  "cs madjedje (ii congresso)"            = "cs ii congresso",
+  "cs malhazine"                          = "cs malhazene",
+  "cs malingapanse"                       = "cs malingapansi",
+  "cs malithe"                            = "cs malite",
+  "cs manga-loforte"                      = "cs manga loforte",
+  "cs marrocanhe"                         = "cs marocanhe",
+  "hr alto molocue"                       = "hd alto molocue",
+  "cs mirrere"                            = "cs merrer",
+  "cs mutucuti"                           = "cs mutucute",
+  "cs nhaconjo"                           = "cs manga nhaconjo",
+  "cs de inhamizua"                       = "cs inhamizua",
+  "cs matola-rio"                         = "cs matola rio",
+  "cs mulotana"                           = "cs mulotane",
+  "cs tchonissa"                          = "cs txonissa",
+  "cs mangol"                             = "cs mangole",
+  "privado sao lucas"                     = "cs sao lucas",
+  "cs inharougue"                         = "cs inharongue",
+  "cs tipitipi"                           = "cs tipi-tipi",
+  "cs amamba"                             = "cs hamamba",
+  "cs de massaquessa"                     = "cs massequessa",
+  "cs mukhotwene"                         = "cs mukotwene",
+  "cs nwahamuza"                          = "cs mwahamuza",
+  "cs pequenos libombos"                  = "cs libombos",
+  "cs vila milenio"                       = "cs vila de milenio",
+  "cs ndindiza"                           = "cs dindiza",
+  "cs uti"                                = "cs ute",
+  "cs mugambane"                          = "cs muguambane",
+  "cs de zuza"                            = "cs zuza",
+  "cs wachicoloane"                       = "cs nwaxicoluane",
+  "cs ndambine 2000"                      = "cs dambine 2000",
+  "cs tubruto (25 junho)"                 = "cs 25 de junho",
+  "cs tubruto (25 6)"                     = "cs 25 de junho",
+  "hr namapa"                             = "hd namapa",
+  "cs mepuagiua"                          = "cs mapuagiua",
+  "cs muchela (sangage)"                  = "cs sangane",
+  "cs ampara"                             = "cs ampapa",
+  "cs palane-mucula"                      = "cs palane mecula",
+  "cs mutsekua"                           = "cs mutsekwa",
+  "cs vladimir lenine"                    = "cs valdmir lenine",
+  "cs nakakana"                           = "cs nacacana",
+  "cs mubanama"                           = "cs muabanama",
+  "cs de chinhequete"                     = "cs chinhequete",
+  "cs de munginge"                        = "cs munginge",
+  "cs macarale"                           = "cs macarrale",
+  "cs murralelo"                          = "cs muralelo",
+  "cs murumbo"                            = "cs murrumbo",
+  "cs nakata"                             = "cs nacata",
+  "cs cunvarre"                           = "cs cunavre",
+  "cs magoanine"                          = "cs magoanine mc",
+  "cs n'tembo"                            = "cs ntembo",
+  "cs de ndolene"                         = "cs ndolene",
+  "cs mussavelane"                        = "cs mussavelene",
+  "cs mirona"                             = "cs mirrona",
+  "cs zonguene"                           = "cs dzonguene",
+  "cs palame (inactiva)"                  = "cs palame",
+  "cs de palame"                          = "cs palame",
+  "cs maringue-sede"                      = "cs maringue",
+  "cs senga senga"                        = "cs senga-senga",
+  "cs michafutene"                        = "cs michafutane",
+  "cs de nhansaua"                        = "cs nhansaua",
+  "cs marrangira"                         = "cs marangira",
+  "cs marrupa"                            = "cs marrupa sede",
+  "cs mucuaiai"                           = "cs mucuiaia",
+  "cs yaranca"                            = "cs yarranca",
+  "cs muhalaze"                           = "cs muhalazi",
+  "cs s. damanse"                         = "cs sao damanso",
+  "cs quartel de boquisso"                = "cs boquisso",
+  "cs km-25"                              = "cs km 25",
+  "cs t.3"                                = "cs t3",
+  "cs ponta do ouro"                      = "cs punta do ouro",
+  "cs mavago"                             = "cs mavago-sede",
+  "cs nsawize"                            = "cs m'sawize",
+  "cs sale"                               = "cs sales",
+  "cs meconta"                            = "cs meconta-sede",
+  "cs tetererene"                         = "cs teterrene",
+  "cs unidade mocambicana"                = "cs unidade mocambique",
+  "cs nambuzi"                            = "cs nambuze",
+  "hd milange"                            = "hd milange-sede",
+  "cs batalhao apoio a paz"               = "cs batalhao a paz",
+  "cs medico militar"                     = "cs militar",
+  "cs mepeone (nakira)"                   = "cs mepeone",
+  "cs radanamaga"                         = "cs ratanamca",
+  "cs xa-momade"                          = "cs xa momade",
+  "cs xa-selemane"                        = "cs xa selemane",
+  "cs muanza"                             = "cs muanza sede",
+  "cs muanza-baixa"                       = "cs muanza baixo",
+  "cs sanguze-muana"                      = "cs sanguze muana",
+  "cs murrupula"                          = "cs murrupula sede",
+  "cs umuato"                             = "cs umuatho",
+  "cs murrupulane"                        = "cs murrupelane",
+  "cs a.d.p.p. muzuane"                   = "cs muzuane",
+  "cs nacla-a-velha"                      = "cs ncala velha",
+  "cs nacala-a-velha"                     = "cs ncala velha",
+  "cs salina"                             = "cs salinas",
+  "cs nacaroa"                            = "cs nacaroa sede",
+  "cs nahadje"                            = "cs nahadge",
+  "cs saua-saua"                          = "cs saua saua",
+  "cs namarroi-sede"                      = "cs namarroi sede",
+  "cs maratene"                           = "cs maratane",
+  "cs namachilo (momala)"                 = "cs namachilo",
+  "cs anexo (psiquiatrico)"               = "cs anexo hospital psiquiatrico",
+  "cs massangulo"                         = "cs massangulu",
+  "cs n'gauma"                            = "cs ngauma",
+  "cs mecuzi-puaze"                       = "cs mecuze phuazi",
+  "cs metuchira lomaco"                   = "cs metuchira",
+  "cs nharchonga"                         = "cs nharuchonga",
+  "cs isapol"                             = "cs esapol",
+  "cs nº 14"                              = "cs nr. 14",
+  "cs nicoadala-sede"                     = "cs nicoadala sede",
+  "cs nipepe"                             = "cs nipepe-sede",
+  "cs pebane-sede"                        = "cs pebane sede",
+  "cs maquival-rio"                       = "cs maquival rio",
+  "cs sangarivera"                        = "cs sangariveira",
+  "cs nhanguzue"                          = "cs nanguzue",
+  "hg polana canico"                      = "cs polana canico",
+  "cs da penitenciaria de mabalane"       = "cs penitenciaria de mabalane",
+  "hp xai xai"                            = "hp xai-xai",
+  "cs odete mechisso"                     = "cs odete mexisso",
+  "hd nacala porto"                       = "hg nacala",
+  "cs navuca"                             = "cs nacuca",
+  "cs esc.bas.agraria"                    = "cs agraria",
+  "cs ampapa"                             = "cs ampara",
+  "hc de quelimane"                       = "hc quelimane",
+  "cs milange"                            = "cs urbano",
+  "cs 18 de 10"                           = "cs 18 de outubro",
+  "cs 25 de 9"                            = "cs 25 de setembro",
+  "cs 19 de 10"                           = "cs 19 de outubro",
+  "cs 1º de 5"                            = "cs 1º de maio",
+  "cs 7 de 4"                             = "cs 7 de abril",
+  "cs estrela vermelha"                   = "cs estrela vermelha (inactiva)",
+  "cs sabao"                              = "cs sabao (inactiva)",
+  "cs 1 de 6"                             = "cs 1 de junho",
+  "cs 1 de 5"                             = "cs 1 de maio",
+  "privado centro de saude arco iris"     = "privado cs arco iris",
+  "privado centro de saude 3 de 2"        = "privado centro de saude 3 de fevereiro",
+  "cs 3 de 2"                             = "cs 3 de fevereiro",
+  "centro de saude de ndango"             = "cs ndango",
+  "cs 3 2"                                = "cs 3 de fevereiro",
+  "posto de saude quarenta"               = "cs quarenta",
+  "centro de saude da cantina de oliveira"= "cs cantina de oliveira",
+  "cs 16 de 6"                            = "cs 16 de junho",
+  "cs 17 de 9"                            = "cs 17 de setembro",
+  "cs 24 de 7"                            = "cs 24 de julho",
+  "cs 4 de 12"                            = "cs 4 de dezembro",
+  "cs 8 de 3"                             = "cs 8 de marco",
+  "cs lugela sede"                        = "cs lugela(inactiva)",
+  "posto medico da penitenciaria"         = "cs penitenciaria",
+  "privado hc beira"                      = "hc beira",
+  "privado consultorio m estrela"         = "privada centro de saude estrela vermelha"
+)
+
+# ── District name mappings ─────────────────────────────────────────────────────
+distrito_mappings <- list(
+  "distrito de nampula" = "nampula cidade",
+  "distrito de lichinga" = "lichinga",
+  "cidade de quelimane"  = "quelimane",
+  "kamaxakene"           = "kamaxakeni",
+  "nacala-porto"         = "nacala porto",
+  "nacala-a-velha"       = "nacala velha",
+  "kamubukwana"          = "mamubukwana",
+  "cidade da beira"      = "beira",
+  "chimbonila"           = "chimbunila",
+  "nlhamankulu"          = "nhlamakulu",
+  "cidade de xai-xai"    = "xai-xai",
+  "lalaua"               = "lalalua"
+)
+
+# ── Province name mappings ────────────────────────────────────────────────────
+provincia_mappings <- list(
+  "maputo cidade" = "cidade de maputo"
+)
+
+# ── Facility population name corrections (join-friendly) ─────────────────────
+# Used for df_poblaciones_clean and df_nueva
+nombres_nuevos <- tribble(
+  ~US,                      ~Distrito,        ~Provincia,          ~nombre_nuevo,
+  "cs tribunal",            "kampfumo",        "cidade de maputo",  "cs nº 2 tribunal",
+  "cs macurungo",           "buzi",            "sofala",            "cs macurungo - 2021",
+  "cs muguliua**",          "molumbo",         "zambezia",          "cs muguliua",
+  "cs urbano",              "nacala porto",    "nampula",           "cs nacala porto",
+  "cs sant egidio (dreams)","quelimane",       "zambezia",          "cs saude santo egidio",
+  "cs hcm",                 "kampfumo",        "cidade de maputo",  "hc maputo",
+  "cs hmm",                 "kampfumo",        "cidade de maputo",  "hm maputo",
+  "hp infulene",            "mamubukwana",     "cidade de maputo",  "hpsi infulene",
+  "cs medico militar",       "namacurra",    "zambezia",         "cs militar",
+  "cs lugela(inactiva)",     "namacurra",    "zambezia",         "cs lugela",
+  "micucuamba",              "lago",         "niassa",           "cs mecuacuamba",
+  "meluluca",                "lago",         "niassa",           "cs melulucas",
+  "n'kolongue",              "lago",         "niassa",           "cs nkolongue",
+  "chuanga",                 "lago",         "niassa",           "cs chiuanga",
+  "cs campo",                "mopeia",       "zambezia",         "cs posto campo",
+  "cs ceramica",             "lichinga",     "niassa",           "cs cerramica",
+  # Same facility, two names: the only population row of the
+  # district without cases and the only facility with cases and no population.
+  "cs sede",                 "nhamatanda",   "sofala",           "hr nhamatanda",
+  "maternidade chidzoio",    "macanga",      "tete",             "cs chidzoio",
+  # Same pairing (the population row "CS Uir" has no figure in any
+  # year, so the link documents the match but adds no population).
+  "cs uir",                  "xai-xai",      "gaza",             "cs fir"
+)
+
+
+# ── US to exclude (duplicates / inactive with no usable data) ────────────────
+us_a_eliminar <- c(
+  "cs banhine ad - dd", "cs bungane ad - dd", "cs chilaulene ad - dd",
+  "cs chipenhe ad", "cs chissano ad", "cs chongoene ad", "cs mangunze ad",
+  "cs vladimir lenine ad", "cs zimilene ad - dd", "cs zongoene ad",
+  "cs machaila ad", "cs maciene ad", "cs macupulane ad", "cs nhacutse ad",
+  "cs danbine 2000 ad", "cs mapai ngaia ad", "cs mapai ad", "cs mepuzi ad",
+  "cs chicavane ad", "cs julius nyerere ad", "cs cucuine ad", "cs siaia ad",
+  "hd mapai ad", "hr chicumbane ad", "cs chidulo ad", "cs nhamavila ad",
+  "cs palame (inactiva)", "cs estrela vermelha (inactiva)", "cs manica (u)", "cs siluvo pedreira", "cs josina machel (inactiva)", "cs prm lichinga"
+)
+```
+
+---
+
+## 4 — Column map and aggregation functions
+
+```{r col-map}
+# ── Rename DHIS2 indicator columns to short codes ────────────────────────────
+col_map <- c(
+  m5APE   = "MAL - Casos de malária clinica (não testados) APE, <5 anos",
+  M5APE   = "MAL - Casos de malária clinica (não testados) APE, ≥ 5 anos",
+  m5US    = "MAL - Casos de malária clinica (não testados) US, <5 anos",
+  M5US    = "MAL - Casos de malária clinica (não testados) US, ≥ 5 anos",
+  HTZm5US = "MAL - Casos de malária confirmada (HTZ positivos) US, <5 anos",
+  HTZM5US = "MAL - Casos de malária confirmada (HTZ positivos) US, ≥ 5 anos",
+  TDRm5APE= "MAL - Casos de malária confirmada (TDR positivos) APE, <5 anos",
+  TDRM5APE= "MAL - Casos de malária confirmada (TDR positivos) APE, ≥ 5 anos",
+  TDRm5US = "MAL - Casos de malária confirmada (TDR positivos) US, <5 anos",
+  TDRM5US = "MAL - Casos de malária confirmada (TDR positivos) US, ≥ 5 anos",
+  ALm5APE = "MAL - Casos de malária tratados com AL APE, <5 anos",
+  ALM5APE = "MAL - Casos de malária tratados com AL APE, ≥ 5 anos",
+  ASAQm5APE="MAL - Casos de malária tratados com ASAQ APE, <5 anos",
+  ASAQM5APE="MAL - Casos de malária tratados com ASAQ APE, ≥ 5 anos",
+  ALm5US  = "MAL - Casos de malária tratados com AL US, <5 anos",
+  ALM5US  = "MAL - Casos de malária tratados com AL US, ≥ 5 anos",
+  ASAQm5US= "MAL - Casos de malária tratados com ASAQ US, <5 anos",
+  ASAQM5US= "MAL - Casos de malária tratados com ASAQ US, ≥ 5 anos",
+  THTZm5US= "MAL - Doentes testados para malária por HTZ US, <5 anos",
+  THTZM5US= "MAL - Doentes testados para malária por HTZ US, ≥ 5 anos",
+  TTDRm5APE="MAL - Doentes testados para malária por TDR APE, <5 anos",
+  TTDRM5APE="MAL - Doentes testados para malária por TDR APE, ≥ 5 anos",
+  TTDRm5US= "MAL - Doentes testados para malária por TDR US, <5 anos",
+  TTDRM5US= "MAL - Doentes testados para malária por TDR US, ≥ 5 anos",
+  # Consultas externas totales (todas las causas), en el
+  # mismo formulario MAL. Sirven para distinguir "formulario vacío" de
+  # "centro abierto sin actividad de malaria".
+  OPDm5APE = "MAL - Total de consultas externas APE, <5 anos",
+  OPDM5APE = "MAL - Total de consultas externas APE, ≥ 5 anos",
+  OPDm5US  = "MAL - Total de consultas externas US, <5 anos",
+  OPDM5US  = "MAL - Total de consultas externas US, ≥ 5 anos"
+)
+
+# ── Apply col_map renaming and compute aggregate columns ─────────────────────
+apply_col_map_and_sums <- function(df) {
+  # Rename indicator columns
+  for (new_name in names(col_map)) {
+    old_name <- col_map[new_name]
+    if (old_name %in% names(df)) {
+      df[[new_name]] <- as.numeric(df[[old_name]])
+    } else if (!new_name %in% names(df)) {
+      df[[new_name]] <- NA_real_
+    }
+  }
+  # Aggregate sums
+  df$NCm <- sum_columns(df, c("m5APE", "m5US"))
+  df$NCM <- sum_columns(df, c("M5APE", "M5US"))
+  df$Cm  <- sum_columns(df, c("HTZm5US", "TDRm5APE", "TDRm5US"))
+  df$CM  <- sum_columns(df, c("HTZM5US", "TDRM5APE", "TDRM5US"))
+  df$TRm <- sum_columns(df, c("ALm5APE", "ALm5US", "ASAQm5US", "ASAQm5APE"))
+  df$TRM <- sum_columns(df, c("ALM5APE", "ALM5US", "ASAQM5US", "ASAQM5APE"))
+  df$TEm <- sum_columns(df, c("THTZm5US", "TTDRm5APE", "TTDRm5US"))
+  df$TEM <- sum_columns(df, c("THTZM5US", "TTDRM5APE", "TTDRM5US"))
+  # Consultas externas. A diferencia de sum_columns(), si ninguna de
+  # las columnas existe en la fuente, o todas estan vacias en esa fila, el
+  # resultado es NA y no 0: "no tenemos el dato" no es "cero consultas".
+  df$OPDm <- sum_columns_na(df, c("OPDm5APE", "OPDm5US"))
+  df$OPDM <- sum_columns_na(df, c("OPDM5APE", "OPDM5US"))
+  df
+}
+
+sum_columns_na <- function(df, cols) {
+  existing <- cols[cols %in% names(df)]
+  if (length(existing) == 0) return(rep(NA_real_, nrow(df)))
+  m <- as.matrix(df[, existing, drop = FALSE])
+  ifelse(rowSums(!is.na(m)) == 0, NA_real_, rowSums(m, na.rm = TRUE))
+}
+```
+
+---
+
+## 5 — Standardisation function (shared across all sources)
+
+```{r standardise-fn}
+# Apply all name standardisations (US, Distrito, Provincia) uniformly.
+
+standardise_names <- function(df) {
+  df %>%
+    # 1. Direct one-to-one dictionary replacements
+    mutate(
+      US        = dplyr::recode(US,        !!!us_mappings),
+      Distrito  = dplyr::recode(Distrito,  !!!distrito_mappings),
+      Provincia = dplyr::recode(Provincia, !!!provincia_mappings)
+    ) %>%
+    # 2. Conditional replacements, matched against the nombres_nuevos lookup table
+    left_join(nombres_nuevos, by = c("US", "Distrito", "Provincia")) %>%
+    mutate(
+      # coalesce() takes 'nombre_nuevo' when the lookup produced one, and keeps
+      # the original 'US' otherwise.
+      US = coalesce(nombre_nuevo, US)
+    ) %>%
+    # 3. Drop the helper column
+    dplyr::select(-nombre_nuevo) %>%
+    # 4. District corrections for specific facilities. Applied here, to every
+    #    source, before any deduplication, so the same facility-month can never
+    #    survive twice under two district names.
+    mutate(Distrito = if_else(str_detect(US, "ntsendeza"), "angonia", Distrito))
+}
+
+# One row per facility-month. When the same facility-month appears more than
+# once (an exact duplicate, or two spellings merged by the dictionaries above),
+# the row reporting more cases (confirmed + non-confirmed, both ages) is kept.
+# Prints how many facility-months had more than one row and how many of those
+# rows were not identical.
+quedarse_con_mas_casos <- function(df, fuente) {
+  df <- df %>%
+    mutate(.total = rowSums(cbind(NCm, NCM, Cm, CM), na.rm = TRUE)) %>%
+    group_by(Provincia, Distrito, US, Ano, Mes)
+  repetidos <- df %>% filter(n() > 1)
+  if (nrow(repetidos) > 0) {
+    distintos <- repetidos %>%
+      summarise(iguales = n_distinct(.total) == 1, .groups = "drop")
+    cat(fuente, ": ", nrow(distintos), " facility-months with more than one row (",
+        sum(!distintos$iguales), " with different case counts; the larger one is kept)\n",
+        sep = "")
+  }
+  df %>%
+    arrange(desc(.total), .by_group = TRUE) %>%
+    slice(1) %>%
+    ungroup() %>%
+    dplyr::select(-.total)
+}
+
+# Parse DHIS2 period names ("Janeiro 2017", "Março 2017", "Mar 2017", ...)
+# into year, month number, a standard month name and a date. The month is read
+# with resolver_mes_pt() (functions.R), which accepts accents, any
+# capitalisation and three-letter abbreviations. A period name that cannot be
+# read stops the script with the offending values listed, instead of the rows
+# being dropped silently.
+parse_periodo <- function(df, fuente) {
+  df <- df %>%
+    mutate(
+      Ano     = as.numeric(str_extract(periodname, "\\d{4}")),
+      Mes_num = resolver_mes_pt(word(str_squish(periodname), 1)),
+      Mes     = MESES_PT[Mes_num],
+      Fecha   = make_date(year = Ano, month = Mes_num, day = 1)
+    )
+  malos <- unique(df$periodname[is.na(df$Fecha)])
+  if (length(malos) > 0)
+    stop("Period names in ", fuente, " that could not be read as month + year:\n  ",
+         paste(head(malos, 20), collapse = "\n  "), call. = FALSE)
+  df
+}
+
+```
+
+---
+
+## 6 — Load and clean the historical DHIS2 export
+
+```{r load-historical}
+df_incidencia_raw <- read_excel(ruta_incidencia_historica)
+
+df_incidencia <- df_incidencia_raw %>%
+  rename(
+    Pais     = orgunitlevel1,
+    Provincia = orgunitlevel2,
+    Distrito  = orgunitlevel3,
+    US        = orgunitlevel4
+  ) %>%
+  # Normalise text
+  mutate(across(c(Provincia, Distrito, US), preprocess_text)) %>%
+  # PS -> CS replacement
+  mutate(across(everything(), ~ gsub("\\bps\\s", "cs ", ., ignore.case = TRUE))) %>%
+  # Apply name standardisations
+  standardise_names()
+
+cat("Historical data loaded:", nrow(df_incidencia), "rows\n")
+```
+
+---
+
+## 7 — Compute indicators and dates (historical)
+
+```{r historical-indicators}
+df_incidencia <- apply_col_map_and_sums(df_incidencia)
+
+# 1-2. Year, month and date from periodname
+df_incidencia <- parse_periodo(df_incidencia, "the historical DHIS2 export")
+
+# 3. Deduplicate: one row per facility per month. After the name
+#    standardisation two spellings of the same facility can land on the same
+#    month (e.g. an old name reporting zeros next to the new one reporting
+#    cases); the row reporting more cases is kept, the same rule as in 8e,
+#    rather than whichever came first in the file.
+df_incidencia <- quedarse_con_mas_casos(df_incidencia, "the historical DHIS2 export")
+
+# 4. Remove inactive facilities and SELECT final columns
+df_final <- df_incidencia %>%
+  filter(!tolower(US) %in% tolower(us_a_eliminar)) %>%
+  # Keep only the spatial data, the periodname, and the aggregated indicators
+  dplyr::select(Provincia, Distrito, US, periodname, Fecha, Ano, Mes_num, Mes, NCm, NCM, Cm, CM, TRm, TRM, TEm, TEM, OPDm, OPDM)
+
+cat("After deduplication and removal:", nrow(df_final), "rows |",
+    n_distinct(df_final$US), "unique facilities\n")
+```
+
+## 8 — Load and clean the new PNCM base (from `INICIO_BASE_NUEVA`)
+
+### 8a — Helper to fix column names
+
+```{r}
+arreglar_columnas <- function(df) {
+  names(df)[1:5] <- c("Periodo", "Pais", "Provincia", "Distrito", "CS")
+  if ("CS...6" %in% names(df)) df <- df %>% dplyr::select(-`CS...6`)
+  df
+}
+
+# Fix common non-canonical US names *before* lowercasing (preserves original case info)
+limpiar_US <- function(df) {
+  df %>%
+    mutate(US = trimws(US)) %>%
+    mutate(US = case_when(
+      startsWith(US, "PS ")              ~ paste0("CS ", substr(US, 4, nchar(US))),
+      startsWith(US, "Posto de Saúde ")  ~ paste0("CS ", substr(US, 15, nchar(US))),
+      startsWith(US, "Centro de Saúde de ") ~ paste0("CS ", substr(US, 19, nchar(US))),
+      startsWith(US, "Centro de Saude de ") ~ paste0("CS ", substr(US, 19, nchar(US))),
+      startsWith(US, "Centro de Saúde da ") ~ paste0("CS ", substr(US, 19, nchar(US))),
+      startsWith(US, "Centro de Saude da ") ~ paste0("CS ", substr(US, 19, nchar(US))),
+      US == "CS 8 de 3"                  ~ "CS 8 de Março",
+      US == "CS 18 de 10"                ~ "CS 18 de Outubro",
+      US == "CS 25 de 9"                 ~ "CS 25 de Setembro",
+      US == "CS 3 de 2"                  ~ "CS 3 de Fevereiro",
+      US == "CS 17 de 9"                 ~ "CS 17 de Setembro",
+      US == "CS 24 de 7"                 ~ "CS 24 de Julho",
+      US == "CS 4 de 12"                 ~ "CS 4 de Dezembro",
+      US == "CS 7 de 4"                  ~ "CS 7 de Abril",
+      US == "CS 3 2"                     ~ "CS 3 Fevereiro",
+      US == "CS 16 de 6"                 ~ "CS 16 de Junho",
+      US == "CS Nacala-a-Velha"          ~ "CS Nacla-a-Velha",
+      US == "CS  Ndango"                 ~ "CS Ndango",
+      US == "CS  Quarenta"               ~ "CS Quarenta",
+      US == "CS  Cantina de Oliveira"    ~ "CS Cantina de Oliveira",
+      US == "CS Sabão (INACTIVA)"        ~ "CS Sabão",
+      US == "CS Estrela Vermelha (INACTIVA)" ~ "CS Estrela Vermelha",
+      US == "Privada Centro de Saúde Estrela Vermelha" ~ "CS Estrela Vermelha",
+      US == "CS Lugela(INACTIVA)"        ~ "CS Lugela",
+      US == "CS Uelela"                  ~ "cs uelele",
+      TRUE ~ US
+    ))
+}
+```
+
+### 8b — Load, join sheets and standardise
+
+```{r load-new-base}
+df_sheet1 <- read_excel(ruta_nueva_base, sheet = 1) %>% arreglar_columnas()
+df_sheet2 <- read_excel(ruta_nueva_base, sheet = 2) %>% arreglar_columnas()
+df_sheet3 <- read_excel(ruta_nueva_base, sheet = 3) %>% arreglar_columnas()
+
+claves_comunes <- c("Periodo", "Pais", "Provincia", "Distrito", "CS")
+
+# Deduplicate each sheet before joining (avoids many-to-many warnings)
+df_sheet1 <- df_sheet1 %>% distinct(across(all_of(claves_comunes)), .keep_all = TRUE)
+df_sheet2 <- df_sheet2 %>% distinct(across(all_of(claves_comunes)), .keep_all = TRUE)
+df_sheet3 <- df_sheet3 %>% distinct(across(all_of(claves_comunes)), .keep_all = TRUE)
+
+df_nueva_bruta <- df_sheet1 %>%
+  full_join(df_sheet2, by = claves_comunes) %>%
+  full_join(df_sheet3, by = claves_comunes)
+
+df_nueva <- df_nueva_bruta %>%
+  rename(US = CS, periodname = Periodo) %>%
+  drop_na(Provincia, Distrito, US) %>%
+  filter(Provincia != "", Distrito != "", US != "") %>%
+  limpiar_US() %>%
+  mutate(across(c(Provincia, Distrito, US), preprocess_text)) %>%
+  mutate(across(everything(), ~ gsub("\\bps\\s", "cs ", ., ignore.case = TRUE))) %>%
+  standardise_names()
+
+cat("New base loaded:", nrow(df_nueva), "rows before date filter\n")
+```
+
+### 8c — Parse dates and keep months from `INICIO_BASE_NUEVA` on
+
+```{r new-base-dates}
+df_nueva <- df_nueva %>%
+  parse_periodo("the new PNCM base") %>%
+  filter(Fecha >= INICIO_BASE_NUEVA)
+
+cat("After date filter (>=", format(INICIO_BASE_NUEVA), "):", nrow(df_nueva), "rows\n")
+```
+
+### 8d — Compute indicators (new base)
+
+```{r new-base-indicators}
+df_nueva <- apply_col_map_and_sums(df_nueva)
+
+# Deduplicate and drop inactive facilities
+df_nueva <- df_nueva %>%
+  quedarse_con_mas_casos("the new PNCM base") %>%
+  filter(!tolower(US) %in% tolower(us_a_eliminar)) %>%
+  dplyr::select(Provincia, Distrito, US, periodname, Fecha, Ano, Mes_num, Mes, NCm, NCM, Cm, CM, TRm, TRM, TEm, TEM, OPDm, OPDM)
+
+
+cat("New base cleaned:", nrow(df_nueva), "rows |",
+    n_distinct(df_nueva$US), "unique facilities\n")
+```
+
+### 8e — Overlap months: best source for each facility-month
+
+```{r combine-overlap}
+# Months covered by both the historical extract and the new base. df_final is
+# already parsed, deduplicated and filtered (sections 6-7).
+df_historico_2025 <- df_final %>%
+  filter(Fecha >= INICIO_BASE_NUEVA) %>%
+  mutate(fuente = "historico",
+         total  = rowSums(cbind(NCm, NCM, Cm, CM), na.rm = TRUE))
+
+df_nueva_marcada <- df_nueva %>%
+  mutate(fuente = "nueva",
+         total  = rowSums(cbind(NCm, NCM, Cm, CM), na.rm = TRUE))
+
+# For each facility-month:
+#   - If it appears in only one source -> keep that one
+#   - If it appears in both -> keep whichever reports more cases for that month
+# This preserves complementary months (for example the new base covering Jan-Jun
+# and the historical extract covering Jul-Dec) and picks the better source when
+# the same month is present in both.
+
+df_nueva <- bind_rows(df_nueva_marcada, df_historico_2025) %>%
+  arrange(Provincia, Distrito, US, Ano, Mes, desc(total)) %>%
+  distinct(Provincia, Distrito, US, Ano, Mes, .keep_all = TRUE) %>%
+  dplyr::select(-fuente, -total)
+
+cat("Overlap period combined (best source per facility-month):", nrow(df_nueva), "rows |",
+    n_distinct(df_nueva$US), "unique facilities\n")
+```
+
+---
+
+## 9 — Merge historical and new base
+
+```{r merge}
+df_final_historico <- df_final %>%
+  filter(Fecha < INICIO_BASE_NUEVA)
+
+df_final_actualizada <- bind_rows(df_final_historico, df_nueva) %>%
+  arrange(Provincia, Distrito, US, Fecha)
+
+# Manual correction: hd chiure stops reporting in March 2023 (cs chiure reports
+# from April 2023), except for one stray month, September 2025. That month is
+# set to zero so the facility counts as closed from April 2023 (edge period,
+# never imputed) instead of having a 2023-2025 internal gap for N3 to fill.
+mes_suelto <- with(df_final_actualizada,
+                   US == "hd chiure" & Distrito == "chiure" & Ano == 2025 & Mes_num == 9)
+df_final_actualizada <- df_final_actualizada %>%
+  mutate(across(c(NCm, NCM, Cm, CM, TRm, TRM, TEm, TEM, OPDm, OPDM), ~ replace(.x, mes_suelto, 0)))
+cat("Manual correction: hd chiure, September 2025 set to zero (", sum(mes_suelto), "row )\n")
+
+cat("Final merged dataset:", nrow(df_final_actualizada), "rows |",
+    n_distinct(df_final_actualizada$US), "unique facilities\n")
+
+write_xlsx(df_final_actualizada,
+           file.path(ruta_salida, "df_final_actualizada.xlsx"))
+cat("OK - df_final_actualizada.xlsx written\n")
+
+```
+
+
+## 10 — Population data
+
+```{r populations}
+# District populations first: the facility fill below can use their growth.
+# ── District-level population ──────────────────────────────────────────────
+# Read the population_long sheet and pivot it to wide so that it lines up with
+# the rest of the pipeline
+df_poblaciones_district_clean <- read_excel(ruta_poblaciones_distrito,
+                                             sheet = "population_long") %>%
+  rename(Province = provincia,
+         District = distrito,
+         Year     = year,
+         Pop      = population) %>%
+  # Drop exact duplicate rows
+  distinct() %>%
+  # Where the same Province+District+Year appears more than once, add the values
+  group_by(Province, District, Year) %>%
+  summarise(Pop = sum(Pop, na.rm = TRUE), .groups = "drop") %>%
+  # Pivot to wide: one column per year
+  pivot_wider(names_from = Year, values_from = Pop) %>%
+  # Normalise text
+  mutate(
+    Province = preprocess_text(Province),
+    District = preprocess_text(District)
+  ) %>%
+  # Province name corrections
+  mutate(
+    Province = str_replace_all(Province, "_", " "),
+    Province = case_when(
+      Province == "maputo cidade"    ~ "cidade de maputo",
+      Province == "maputo provincia" ~ "maputo provincia",
+      TRUE                           ~ Province
+    )
+  ) %>%
+  # District name corrections
+  mutate(
+  District = case_when(
+    District == "pemba"                 ~ "cidade de pemba",
+    District == "xai_xai"              ~ "xai-xai",
+    District == "inhambane"            ~ "cidade de inhambane",
+    District == "chimoio"              ~ "cidade de chimoio",
+    District == "nampula"              ~ "nampula cidade",
+    District == "tete"                 ~ "cidade de tete",
+    District == "palmai"               ~ "palma",
+    District == "mandlacaze"           ~ "mandlakazi",
+    District == "vilankulo"            ~ "vilankulos",
+    District == "lalaua"               ~ "lalalua",
+    District == "mugincual"            ~ "mogincual",
+    District == "chimbonila"           ~ "chimbunila",
+    District == "municipal kamavota"   ~ "kamavota",
+    District == "municipal kamaxaquene"~ "kamaxakeni",
+    District == "municipal kampfumo"   ~ "kampfumo",
+    District == "municipal kamubukwana"~ "mamubukwana",
+    District == "municipal kanyakae"   ~ "kanyaka",
+    District == "municipal katembe"    ~ "katembe",
+    District == "municipal nlhamankulu"~ "nhlamakulu",
+    TRUE                               ~ District
+  )
+) %>%
+  # Collapse the Maputo sub-districts into a single record per province+district
+  group_by(Province, District) %>%
+  summarise(across(where(is.numeric), \(x) sum(x, na.rm = TRUE)), .groups = "drop")
+
+write_xlsx(df_poblaciones_district_clean,
+           file.path(ruta_salida, "df_poblaciones_district_clean.xlsx"))
+cat("OK - df_poblaciones_district_clean.xlsx written\n")
+cat("  Districts:", nrow(df_poblaciones_district_clean), "\n")
+
+# ── Facility-level population (US Mozambique) ──────────────────────────────
+df_poblaciones_clean <- read_excel(ruta_poblaciones_us) %>%
+  # 1. Normalise text and fix single-word US names
+  mutate(
+    Provincia = preprocess_text(Provincia),
+    Distrito  = preprocess_text(Distrito),
+    US        = preprocess_text(US),
+    US        = if_else(str_count(US, "\\s") == 0, paste0("cs ", US), US)
+  ) %>%
+  # 2. Manual name corrections
+  mutate(US = case_when(
+    Distrito == "lago" & US == "cs micucuamba" ~ "cs mecuacuamba",
+    Distrito == "lago" & US == "cs meluluca"   ~ "cs melulucas",
+    Distrito == "lago" & US == "cs n'kolongue" ~ "cs nkolongue",
+    Distrito == "lago" & US == "cs chuanga"    ~ "cs chiuanga",
+    Provincia == "sofala"  & Distrito == "buzi"           & US == "cs ampara"  ~ "cs ampapa",
+    Provincia == "nampula" & Distrito == "nampula cidade" & US == "hm nampula" ~ "hc nampula",
+    Provincia == "sofala"  & Distrito == "buzi"           & US == "hr buzi"    ~ "hd buzi",
+    TRUE ~ US
+  )) %>%
+  # 3. Apply cross-reference table
+  left_join(nombres_nuevos, by = c("US", "Distrito", "Provincia")) %>%
+  mutate(US = if_else(!is.na(nombre_nuevo), nombre_nuevo, US)) %>%
+  dplyr::select(-nombre_nuevo)
+
+# 4. Fill the years without an official population.
+#    Rule: if a facility has an official population (non-zero) in any year, every
+#    year without one starts from the figure of the NEAREST year that has one
+#    (ties go to the earlier year), scaled as POP_FILL_METHOD says below. A
+#    facility with no official figure at all stays NA, so Step 01 sends it to
+#    Voronoi (when it has GPS) or leaves it out.
+#
+#    Figures inconsistent with the district's INE projection were already
+#    removed from the input file (its sheet "cambios" logs each change), so
+#    their years are filled here like any other year without a figure.
+#    Zeros are treated as missing, not as figures: the population file holds 43
+#    zero cells across 30 facilities (mostly referral hospitals and prison
+#    clinics). The nearest year is always searched among the official figures,
+#    never among years already filled.
+
+POP_YEARS <- ANO_INICIO:ANO_FIN_DATOS
+pop_cols  <- grep("^pop_\\d{4}$", names(df_poblaciones_clean), value = TRUE)
+
+# Real official figures only: no NA, no zeros, no negatives.
+pop_real <- df_poblaciones_clean %>%
+  dplyr::select(US, Distrito, Provincia, dplyr::all_of(pop_cols)) %>%
+  tidyr::pivot_longer(dplyr::all_of(pop_cols),
+                      names_to = "Data_Year", values_to = "pop") %>%
+  dplyr::mutate(Data_Year = as.numeric(sub("pop_", "", Data_Year))) %>%
+  dplyr::filter(!is.na(pop), pop > 0)
+
+# Years without an official figure: the figure of the nearest real year (ties:
+# the earlier one) scaled by the change of the district's INE population
+# between the two years, so the facility grows like its district (national INE
+# change where the district is not in the INE table). Copying the nearest year
+# unchanged would leave facility populations flat while the INE projections
+# grow, and the Voronoi estimates, calibrated against them, would drift.
+#   "district_growth" = the rule above (used in the paper)
+#   "nearest"         = nearest real year, unchanged (alternative)
+POP_FILL_METHOD <- "district_growth"
+pop_filled <- rellenar_poblacion_us(pop_real, POP_YEARS, metodo = POP_FILL_METHOD,
+                                    pob_distrito = df_poblaciones_district_clean) %>%
+  dplyr::transmute(US, Distrito, Provincia, col = paste0("pop_", Year), pop) %>%
+  tidyr::pivot_wider(names_from = col, values_from = pop)
+cat("Facility population, years without an official figure:", POP_FILL_METHOD, "\n")
+
+# The official figures alone, without the projected years.
+write_xlsx(pop_real, file.path(ruta_salida, "df_poblaciones_us_reales.xlsx"))
+
+# Facilities with no official figure are absent from pop_filled and come back
+# through the join with NA in every year, which is the intended outcome.
+# pop_filled is unique per facility, so the join cannot multiply rows.
+df_poblaciones_clean <- df_poblaciones_clean %>%
+  dplyr::select(-dplyr::any_of(paste0("pop_", POP_YEARS))) %>%
+  dplyr::left_join(pop_filled, by = c("US", "Distrito", "Provincia"))
+
+
+
+write_xlsx(df_poblaciones_clean,
+           file.path(ruta_salida, "df_poblaciones_clean.xlsx"))
+cat("OK - df_poblaciones_clean.xlsx written\n")
+cat("  Facilities:", nrow(df_poblaciones_clean), "\n")
+
+```
+
+---
+
+## 11 — GPS data
+
+### 11a — Load and clean combined GPS
+
+```{r gps-load}
+# GPS_US_Mozambique.xlsx (sheet "gps") has ONE row per facility, already under
+# the facility, district and province names of the case data, with the source
+# of each coordinate (Fonte: PNCM database or Google Maps; Ficheiro_original).
+# It rests on name matches for 195 facility names, 12 districts and 1 province;
+# its sheet "cambios" lists every row merged or dropped.
+gps_raw <- read_excel(ruta_gps, sheet = "gps") %>%
+  mutate(
+    US        = preprocess_text(US),
+    Distrito  = preprocess_text(Distrito),
+    Provincia = preprocess_text(Provincia),
+    Latitude  = suppressWarnings(as.numeric(Latitude)),
+    Longitude = suppressWarnings(as.numeric(Longitude))
+  )
+cat("GPS rows by source:\n"); print(count(gps_raw, Fonte))
+
+cols_gps <- c("US", "Distrito", "Provincia", "Latitude", "Longitude")
+
+GPS_data <- gps_raw %>%
+  dplyr::select(all_of(cols_gps)) %>%
+  distinct()
+
+# The file already has one row per facility. Kept as a safeguard: a facility
+# entered twice would duplicate its rows in every later join and its cases
+# would be counted twice, so the first row with coordinates is kept.
+GPS_data <- GPS_data %>%
+  mutate(.orden = row_number(),
+         .sin_coord = is.na(Latitude) | is.na(Longitude)) %>%
+  arrange(.sin_coord, .orden) %>%
+  distinct(US, Distrito, Provincia, .keep_all = TRUE) %>%
+  arrange(.orden) %>%
+  dplyr::select(-.orden, -.sin_coord)
+
+cat("GPS data combined:", nrow(GPS_data), "facilities\n")
+```
+
+---
+
+## 12 — Spatial validation of GPS coordinates
+
+Checks that each facility's coordinates fall inside the expected district
+polygon. Coordinates more than 100 km from the declared district are removed.
+
+```{r spatial-validation}
+stopifnot(
+  "Shapefile not found - update ruta_shapefile in the config chunk (Section 1)." =
+    file.exists(ruta_shapefile)
+)
+
+# Shapefile names are recoded to the database spellings with the same tables
+# the maps use (RECODE_DISTRITOS / RECODE_PROVINCIAS in functions.R), so a
+# district cannot match on a map and fail here, or the other way round.
+shp_distritos <- st_read(ruta_shapefile, quiet = TRUE) %>%
+  mutate(
+    ADM2_PT = preprocess_text(ADM2_PT),
+    ADM1_PT = preprocess_text(ADM1_PT)
+  )
+
+shp_distritos$ADM2_PT <- dplyr::recode(shp_distritos$ADM2_PT, !!!RECODE_DISTRITOS)
+shp_distritos$ADM1_PT <- dplyr::recode(shp_distritos$ADM1_PT, !!!RECODE_PROVINCIAS)
+
+# Spatial join
+GPS_sf <- GPS_data %>%
+  filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+
+GPS_joined <- st_join(GPS_sf, shp_distritos[, c("ADM2_PT", "ADM1_PT")]) %>%
+  mutate(
+    Distrito_base      = preprocess_strict(Distrito),
+    Distrito_shapefile = preprocess_strict(ADM2_PT),
+    # A point outside every district polygon (at sea, outside the country)
+    # has no shapefile district, so coincide is NA and filter(!coincide)
+    # below drops it: such points are ACCEPTED and listed for review. To
+    # send them to the distance check (and reject them), use
+    # coincide = dplyr::coalesce(Distrito_base == Distrito_shapefile, FALSE).
+    coincide           = Distrito_base == Distrito_shapefile
+  )
+
+cat("Spatial join complete:\n")
+print(table(GPS_joined$coincide, useNA = "ifany"))
+
+# Points outside every district polygon (at sea, outside the country, latitude
+# and longitude swapped) are ACCEPTED: the 100 km rule below only sees
+# points that fall inside a district other than the declared one. They are
+# listed here so that they can be checked by hand.
+gps_fuera_poligonos <- GPS_joined %>%
+  filter(is.na(ADM2_PT)) %>%
+  mutate(Longitude = sf::st_coordinates(geometry)[, 1],
+         Latitude  = sf::st_coordinates(geometry)[, 2]) %>%
+  st_drop_geometry() %>%
+  dplyr::select(US, Distrito, Provincia, Latitude, Longitude)
+write_xlsx(gps_fuera_poligonos, file.path(ruta_salida, "GPS_fuera_de_poligonos.xlsx"))
+cat("Points outside every district polygon (accepted, listed for review):",
+    nrow(gps_fuera_poligonos), "- GPS_fuera_de_poligonos.xlsx\n")
+
+GPS_no_match <- GPS_joined %>%
+  filter(!coincide) %>%
+  # Maputo City is reported at province level — these apparent mismatches are OK
+  filter(!(tolower(trimws(Provincia)) == "cidade de maputo" &
+           tolower(trimws(ADM2_PT))   == "cidade de maputo"))
+
+cat("Potential GPS mismatches (excl. Maputo City):", nrow(GPS_no_match), "\n")
+```
+
+```{r gps-distance-validation}
+GPS_DISTANCE_THRESHOLD_M <- 100000  # 100 km — facilities within this distance
+                                     # of their declared district are treated
+                                     # as border/precision noise and kept
+
+shp_distritos_lookup <- shp_distritos %>%
+  mutate(distrito_key = preprocess_strict(ADM2_PT))
+shp_distritos_utm <- st_transform(shp_distritos_lookup, 32736)
+moz_boundary_utm  <- st_transform(st_union(shp_distritos), 32736)
+
+# Distance from each point to its declared district. Written as a plain loop
+# over the rows so that it also works when there is no mismatch at all (a
+# rowwise() mutate fails on a table with zero rows).
+distancia_distrito_declarado <- function(geom, distrito) {
+  vapply(seq_along(distrito), function(i) {
+    target <- shp_distritos_utm[shp_distritos_utm$distrito_key %in% distrito[i], ]
+    if (nrow(target) == 0) return(NA_real_)  # name not in shapefile: cannot be measured
+    as.numeric(st_distance(geom[i], st_union(target$geometry)))
+  }, numeric(1))
+}
+
+GPS_mismatch_distance <- GPS_no_match %>%
+  st_transform(32736) %>%
+  mutate(
+    dist_to_declared_district_m = distancia_distrito_declarado(geometry, Distrito_base),
+    outside_mozambique = as.numeric(st_distance(geometry, moz_boundary_utm)) > 0
+  ) %>%
+  mutate(
+    gps_decision = case_when(
+      is.na(dist_to_declared_district_m)                        ~ "reject",
+      dist_to_declared_district_m <= GPS_DISTANCE_THRESHOLD_M    ~ "accept",
+      TRUE                                                       ~ "reject"
+    )
+  ) %>%
+  st_drop_geometry() %>%
+  dplyr::select(US, Distrito, Provincia, Distrito_base, Distrito_shapefile, ADM1_PT,
+         dist_to_declared_district_m, outside_mozambique, gps_decision)
+
+# Rejected facilities are identified by their full key: a facility name is not
+# unique nationally, and rejecting by name would also wipe the (correct)
+# coordinates of every other facility with the same name.
+facilities_gps_rejected <- GPS_mismatch_distance %>%
+  filter(gps_decision == "reject") %>%
+  distinct(US, Distrito, Provincia)
+
+cat(nrow(facilities_gps_rejected), "of", nrow(GPS_mismatch_distance),
+    "mismatched facilities rejected (>", GPS_DISTANCE_THRESHOLD_M / 1000,
+    "km from declared district, or district name not found in shapefile)\n")
+
+write_xlsx(GPS_mismatch_distance,
+           file.path(ruta_salida, "Table_GPS_Distance_Validation.xlsx"))
+
+rechazada <- paste(GPS_data$US, GPS_data$Distrito, GPS_data$Provincia, sep = "||") %in%
+  paste(facilities_gps_rejected$US, facilities_gps_rejected$Distrito,
+        facilities_gps_rejected$Provincia, sep = "||")
+GPS_data <- GPS_data %>%
+  mutate(
+    Latitude  = if_else(rechazada, NA_real_, Latitude),
+    Longitude = if_else(rechazada, NA_real_, Longitude)
+  )
+
+cat("GPS_data ready - invalidated coordinates for", sum(rechazada), "facilities\n")
+```
+
+---
+
+## 13 — Write GPS output
+
+```{r gps-write}
+write_xlsx(GPS_data, file.path(ruta_salida, "GPS_data.xlsx"))
+cat("OK - GPS_data.xlsx written\n")
+
+cat("\n=== 00_prepare_databases complete ===\n")
+cat("Output files written to:", ruta_salida, "\n")
+```
+
+---
+
+## Session info
+
+```{r session-info}
+sessionInfo()
+```

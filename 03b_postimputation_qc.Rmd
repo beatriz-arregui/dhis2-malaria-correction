@@ -1,0 +1,1780 @@
+---
+title: "Malaria Incidence Pipeline — Step 03b: Post-Imputation QC & Triangulation"
+subtitle: "03b_postimputation_qc.Rmd"
+author: "Beatriz Arregui-Gallego"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+    fig_width: 13
+    fig_height: 7
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  dpi     = 150
+)
+```
+
+## Overview
+
+National totals, confidence intervals of the cross-validation and the tests
+of candidate disruptions, for the manuscript.
+
+**Run after `03_structural_gap_imputation.Rmd`.** This script does **not**
+recompute the imputation — it reads what the earlier scripts wrote to disk, so
+it can be knitted on its own:
+
+| Object | Source | Used for |
+|---|---|---|
+| `df_n3` | 03 (`intermediates/df_n3.rds`) | Sections B and E |
+| `cv_results` | 03 (`intermediates/cv_results.rds`) | Section C: Table 1, N3 rows |
+| `df_incidencia_anual_distrito` | 01 (`01_pipeline/*.xlsx`) | Section D: national totals |
+| `df_incidencia_n3_anual_distrito` | 03 (`03_imputation/tables/*.xlsx`) | Section D: national totals |
+
+| Section | Output | Used in |
+|---|---|---|
+| B | `Table_N3_QC_Summary.xlsx` | Fig. 3a (04) |
+| C | `Table_Paper_CV_N3_ByGapLength.xlsx`, `Table_N3_CV_Bootstrap_CI.xlsx` | Table 1, N3 rows (04) |
+| D | `Table_National_Reconciliation_CleanedN1N2N3.xlsx` | Results (Cumulative impact of the correction stages): cases added at each stage |
+| E | `Table_Paper_Triangulation.xlsx` and `Table_Triangulation_*.xlsx` | Supplementary Table 4, Results (Disruptions associated with reporting gaps) and Supplementary Note 2 |
+
+**This script draws no figures.** Every table is written to
+`<ruta_salida>/03_imputation/tables/`, except Section D, which goes to
+`<ruta_salida>/02_qc/tables/`.
+
+---
+
+## A — Libraries, config, environment guard
+
+```{r config}
+# functions.R must sit in the same folder as this script. If "cannot open file
+# 'functions.R'" appears, set the working directory to this folder: in RStudio,
+# Session > Set Working Directory > To Source File Location.
+source("functions.R")
+
+library(writexl)
+
+# =============================================================================
+# CONFIGURATION -- EDIT THE PATH BELOW BEFORE RUNNING THIS SCRIPT.
+# =============================================================================
+# Output folder of the whole pipeline: the same ruta_salida used in 00 and 01.
+ruta_salida <- "C:/Users/barregui/Desktop/Proyecto/Incidencia/Data Analysis/Codigo/Bases_definitivas"
+# District-level impact of every tropical cyclone, 2017-2026:
+# "Mozambique: Impact of Cyclones", OCHA Mozambique on HDX (data from INGD),
+# downloaded as cyclone_historical-data-2017-2026.xlsx. Put the file in
+# ruta_salida or change this path.
+ruta_ciclones_hdx <- file.path(ruta_salida, "cyclone_historical-data-2017-2026.xlsx")
+# =============================================================================
+# END OF CONFIGURATION
+# =============================================================================
+
+DIRS <- make_output_dirs(ruta_salida)
+```
+
+```{r load-inputs}
+df_n3 <- leer_salida(file.path(DIRS$intermediates, "df_n3.rds"),
+                     "Sections B and E (run 03_structural_gap_imputation.Rmd)")
+cv_results <- leer_salida(file.path(DIRS$intermediates, "cv_results.rds"),
+                          "Section C (run 03_structural_gap_imputation.Rmd)")
+df_incidencia_anual_distrito <- leer_salida(
+  file.path(DIRS$pipeline, "df_incidencia_anual_distrito_2017-2025.xlsx"),
+  "Section D (run 01_incidence_pipeline.Rmd)")
+df_incidencia_n3_anual_distrito <- leer_salida(
+  file.path(DIRS$imp_tables, "df_incidencia_n3_anual_distrito.xlsx"),
+  "Section D (run 03_structural_gap_imputation.Rmd)")
+
+required_cols <- c(
+  "N1m","N1M","N2m","N2M","N3m","N3M",
+  "gap_imputed_m","gap_imputed_M","gap_method_m","gap_method_M","gap_ratio_m",
+  "inactive_structural_m","inactive_structural_M",
+  "fuera_operacion_m","fuera_operacion_M",
+  "Provincia","Distrito","US","Ano","Mes","Fecha"
+)
+missing_cols <- setdiff(required_cols, names(df_n3))
+if (length(missing_cols) > 0)
+  stop("df_n3.rds is missing columns: ", paste(missing_cols, collapse = ", "),
+       "\nRe-run 03_structural_gap_imputation.Rmd.")
+
+cat("Inputs loaded.\n")
+cat("  df_n3 rows        :", nrow(df_n3), "\n")
+cat("  Unique facilities :", nrow(distinct(df_n3, Provincia, Distrito, US)), "\n")
+cat("  cv_results rows   :", nrow(cv_results), "\n")
+```
+
+---
+
+## B — N1 / N2 / N3 national totals by year
+
+
+```{r final-counts}
+df_final_counts <- df_n3 %>%
+  mutate(
+    Ano     = as.integer(Ano),
+    # Each age group is counted only in the months when that group is in
+    # operation; a month where only one group is out of operation keeps the
+    # other group's cases.
+    Raw_tot = suma_edades_operativas(coalesce(Cm, 0) + coalesce(NCm, 0),
+                                     coalesce(CM, 0) + coalesce(NCM, 0),
+                                     fuera_operacion_m, fuera_operacion_M),
+    N1_tot  = suma_edades_operativas(N1m, N1M, fuera_operacion_m, fuera_operacion_M),
+    N2_tot  = suma_edades_operativas(N2m, N2M, fuera_operacion_m, fuera_operacion_M),
+    N3_tot  = suma_edades_operativas(N3m, N3M, fuera_operacion_m, fuera_operacion_M)
+  ) %>%
+  filter(Ano <= MAX_ANO) %>%
+  group_by(Ano) %>%
+  summarise(
+    Raw_national = round(sum(Raw_tot, na.rm = TRUE)),
+    N1_national  = round(sum(N1_tot, na.rm = TRUE)),
+    N2_national  = round(sum(N2_tot, na.rm = TRUE)),
+    N3_national  = round(sum(N3_tot, na.rm = TRUE)),
+    Pct_N1_to_N2 = round(100*(N2_national-N1_national)/pmax(N1_national,1),1),
+    Pct_N2_to_N3 = round(100*(N3_national-N2_national)/pmax(N2_national,1),1),
+    Pct_N1_to_N3 = round(100*(N3_national-N1_national)/pmax(N1_national,1),1),
+    .groups = "drop"
+  )
+
+# The national series by year: read by 04 (Fig. 3a).
+cat("National case counts by correction stage:\n")
+print(df_final_counts)
+
+write_xlsx(df_final_counts,
+           file.path(DIRS$imp_tables, "Table_N3_QC_Summary.xlsx"))
+cat("Table_N3_QC_Summary.xlsx saved.\n")
+```
+
+---
+
+## C — Confidence intervals of the cross-validation (Table 1, N3 rows)
+
+```{r tbl-cv-bootstrap-ci}
+## Confidence intervals for the N3 cross-validation metrics.
+## Nothing is re-imputed here: the evaluation sample already computed in script
+## 03 is resampled to obtain the sampling uncertainty of rho / MAE / bias.
+## FACILITIES are resampled, not rows, because the months of a single simulated
+## gap are not independent of each other (cluster bootstrap), and they are
+## resampled within each province, as the sample was drawn (stratified).
+
+df_eval_all <- attr(cv_results, "eval_data")
+stopifnot(
+  "cv_results has no usable eval_data -- run 03_structural_gap_imputation.Rmd first" =
+    !is.null(df_eval_all) && nrow(df_eval_all) > 0
+)
+
+boot_cv_metrics <- function(d, B = 2000, seed = 42, truth = "N2m_true", pred = "N3m") {
+  # truth / pred name the columns, so the same bootstrap serves under-5, 5+
+  # and both age groups (eval_data_by_age has columns truth, pred). The
+  # resampling itself is boot_cluster_ci() in functions.R, shared with the N2
+  # rows of 02: facilities as clusters, stratified by province as the
+  # validation sample was drawn.
+  boot_cluster_ci(d, truth = truth, pred = pred, strata = "Provincia",
+                  B = B, seed = seed)
+}
+
+# One bootstrap per age group (<5, 5+, both combined) and gap length. If
+# cv_results.rds carries no eval_data_by_age, only the under-5 rows are
+# produced.
+df_eval_edad <- attr(cv_results, "eval_data_by_age")
+if (is.null(df_eval_edad) || nrow(df_eval_edad) == 0) {
+  cat("cv_results.rds has no eval_data_by_age: under-5 only.\n")
+  df_eval_edad <- df_eval_all %>%
+    dplyr::transmute(Provincia, Distrito, US, Fecha, Gap_Length, age = "<5",
+                     truth = N2m_true, pred = N3m)
+}
+cv_ci <- df_eval_edad %>%
+  split(list(.$age, .$Gap_Length), drop = TRUE) %>%
+  lapply(function(d) {
+    boot_cv_metrics(d, truth = "truth", pred = "pred") %>%
+      dplyr::mutate(age          = d$age[1],
+                    Gap_Length   = d$Gap_Length[1],
+                    n_obs        = nrow(d),
+                    n_facilities = dplyr::n_distinct(
+                      paste(d$Provincia, d$Distrito, d$US, sep = "||")),
+                    .before = 1)
+  }) %>%
+  dplyr::bind_rows() %>%
+  dplyr::arrange(match(age, c("<5", "5+", "Both")), Gap_Length)
+
+cat("\n--- Cluster-bootstrap 95% CIs for N3 CV metrics (2,000 replicates) ---\n")
+print(as.data.frame(cv_ci))
+
+write_xlsx(cv_ci, file.path(DIRS$imp_tables, "Table_N3_CV_Bootstrap_CI.xlsx"))
+cat("OK Table_N3_CV_Bootstrap_CI.xlsx\n")
+
+# -- Manuscript Table 1, N3 rows, exactly as printed in the paper ------------
+# Merges the point estimates (cv_results) with the bootstrap intervals
+# (cv_ci) and adds MAE as a % of the mean true value. It is assembled here in
+# one place so that the published columns cannot drift apart.
+ci_wide <- cv_ci %>%
+  dplyr::select(age, Gap_Length, metric, lo, hi) %>%
+  tidyr::pivot_wider(names_from = metric, values_from = c(lo, hi))
+
+# Point estimates of the three age groups in one long table
+# (columns of cv_results: under-5 *_m and unsuffixed, 5+ *_M, both *_both).
+puntos_edad <- function(edad, suf) {
+  if (edad == "<5")
+    return(cv_results %>% dplyr::transmute(
+      age = "<5", Gap_Length, n_obs, Mean_true = Mean_true_m, Spearman = Spearman_m,
+      MAE = MAE_m, RMSE = RMSE_m, Bias_pct = Bias_m_pct, Within_10pct, Within_25pct))
+  if (!paste0("n_obs", suf) %in% names(cv_results)) return(NULL)
+  cols <- c("n_obs", "Mean_true", "Spearman", "MAE", "RMSE", "Bias_pct",
+            "Within_10pct", "Within_25pct")
+  out <- cv_results[, c("Gap_Length", paste0(cols, suf))]
+  names(out) <- c("Gap_Length", cols)
+  dplyr::mutate(out, age = edad, .before = 1)
+}
+puntos <- dplyr::bind_rows(puntos_edad("<5", ""), puntos_edad("5+", "_M"),
+                           puntos_edad("Both", "_both"))
+
+tabla1_n3 <- puntos %>%
+  dplyr::left_join(ci_wide, by = c("age", "Gap_Length")) %>%
+  dplyr::transmute(
+    `Age group`             = age,
+    `Gap (months)`          = Gap_Length,
+    `N obs.`                = n_obs,
+    `Mean true`             = Mean_true,
+    `Spearman rho (95% CI)` = sprintf("%.3f (%.3f-%.3f)", Spearman, lo_rho, hi_rho),
+    MAE                     = MAE,
+    `MAE (% mean)`          = paste0(sprintf("%.1f", 100 * MAE / Mean_true), "%"),
+    RMSE                    = RMSE,
+    `Bias % (95% CI)`       = sprintf("%+.1f (%+.1f to %+.1f)", Bias_pct, lo_bias, hi_bias),
+    `Within 10%`            = paste0(Within_10pct, "%"),
+    `Within 25%`            = paste0(Within_25pct, "%")
+  )
+
+cat("\n--- Manuscript Table 1, N3 rows ---\n")
+print(as.data.frame(tabla1_n3))
+write_xlsx(tabla1_n3, file.path(DIRS$imp_tables, "Table_Paper_CV_N3_ByGapLength.xlsx"))
+cat("OK Table_Paper_CV_N3_ByGapLength.xlsx\n")
+```
+
+
+---
+
+## D — National totals at each stage (Results)
+
+The cases added at each stage, as quoted in Results (Cumulative impact of the
+correction stages), each as a percentage of the cleaned total, from the annual
+district tables of 01 (cleaned, N1, N2) and 03 (N3), joined on the same
+district-years.
+
+```{r national-totals-districts}
+tabla_audit_base <- df_incidencia_anual_distrito %>%
+  rename(
+    Raw_Cases = `Annual Cases`,        # Cases after cleaning, no adjustment
+    N1_Cases  = N1,                    # Positivity adjustment
+    N2_Cases  = Adjusted_Annual_Cases  # N1 + short-gap interpolation
+  ) %>%
+  left_join(
+    df_incidencia_n3_anual_distrito %>%
+      dplyr::select(Provincia, Distrito, Ano, N3_Cases = Annual_Cases_N3),
+    by = c("Provincia", "Distrito", "Ano")
+  ) %>%
+  # The study period ends in December 2025; a later, partial year is dropped.
+  dplyr::filter(Ano <= MAX_ANO)
+```
+
+```{r national-reconciliation}
+# National cleaned / N1 / N2 / N3 totals ("Raw" is the internal name of the
+# cleaned cases). Not from Section B, which sums df_n3
+# and leaves out months outside a facility's operating lifetime:
+# tabla_audit_base is the only place where all four figures (cleaned/N1/N2/N3)
+# are joined on the same district-year, so the national figures reported in
+# the text come from here.
+
+# Step 1: check whether the left join with N3 left any hole (a district-year
+# present in Raw/N1/N2 but with no N3 row). Summing with na.rm = TRUE would
+# hide those rows instead of flagging them, so make them visible first.
+n_na_n3 <- sum(is.na(tabla_audit_base$N3_Cases))
+cat("District-years with no N3_Cases after the join:", n_na_n3,
+    "of", nrow(tabla_audit_base), "\n")
+if (n_na_n3 > 0) {
+  print(tabla_audit_base %>% filter(is.na(N3_Cases)) %>%
+          dplyr::select(Provincia, Distrito, Ano, Raw_Cases, N1_Cases, N2_Cases))
+}
+
+# Step 2: national total, a single sum() per column over every district and
+# every year of the study period.
+nacional <- tabla_audit_base %>%
+  summarise(
+    Raw_total = sum(Raw_Cases, na.rm = TRUE),
+    N1_total  = sum(N1_Cases,  na.rm = TRUE),
+    N2_total  = sum(N2_Cases,  na.rm = TRUE),
+    N3_total  = sum(N3_Cases,  na.rm = TRUE)
+  ) %>%
+  mutate(
+    Delta_Raw_N1     = N1_total - Raw_total,
+    Delta_Raw_N1_pct = round(100 * Delta_Raw_N1 / Raw_total, 2),
+    Delta_N1_N2      = N2_total - N1_total,
+    Delta_N1_N2_pct  = round(100 * Delta_N1_N2 / N1_total, 2),
+    Delta_N2_N3      = N3_total - N2_total,
+    Delta_N2_N3_pct  = round(100 * Delta_N2_N3 / N2_total, 2),
+    Delta_Raw_N3     = N3_total - Raw_total,
+    Delta_Raw_N3_pct = round(100 * Delta_Raw_N3 / Raw_total, 2),
+    Delta_N1_N3      = N3_total - N1_total,
+    Delta_N1_N3_pct  = round(100 * Delta_N1_N3 / N1_total, 2),
+    # As quoted in the Results: every stage as a percentage of the cleaned total
+    Delta_N1_N2_pct_of_cleaned = round(100 * Delta_N1_N2 / Raw_total, 2),
+    Delta_N2_N3_pct_of_cleaned = round(100 * Delta_N2_N3 / Raw_total, 2)
+  )
+
+cat("\n--- National reconciliation (from tabla_audit_base, study period only) ---\n")
+print(as.data.frame(nacional))
+
+write_xlsx(dplyr::rename_with(nacional, ~ gsub("Raw", "Cleaned", .x, fixed = TRUE)),
+           file.path(DIRS$qc_tables, "Table_National_Reconciliation_CleanedN1N2N3.xlsx"))
+cat("\nOK Table_National_Reconciliation_CleanedN1N2N3.xlsx\n")
+```
+
+
+---
+
+## E — Candidate disruptions (Supplementary Table 4)
+
+Each candidate disruption is tested with the same engine (E5): armed conflict
+in Cabo Delgado (positive control), tropical cyclones, the 2024-25
+post-electoral unrest, mass malaria campaigns, the onset of COVID-19 and the
+health worker strikes; the cyclone and campaign tests are then repeated one
+year earlier (negative control). E3 and E4 give the Cabo Delgado
+figures quoted in Results (Disruptions associated with reporting gaps), and
+the national peaks (Results) and the seasonality of gap onsets (Supplementary
+Note 2) are reported as context.
+
+**Two variables are tested throughout**: `gap` (a month with no report at all,
+N2→N3) and `corrected` (a month that was reported and then changed, N1→N2).
+
+**Cyclone districts** are the districts with people affected in the INGD
+records compiled by OCHA (`ruta_ciclones_hdx`), available for every storm from
+Idai (2019) to Jude (2025); Dineo (2017) cannot be evaluated, as the data
+contain no earlier years. The seven core conflict districts are excluded from
+both groups of every test except the conflict test.
+
+### E1 · External reference data
+
+```{r triangulation-data}
+## Conflict chronology. NOT ACLED microdata: a chronology compiled from public
+## sources (ACAPS, ReliefWeb, Crisis Group, Daily Maverick, press). Only two
+## entries have a known day; the rest are month-level, flagged in date_certainty.
+##
+## Nangade and Meluco: attacks before the end of the 2020 window, so their
+## "core" classification rests on the chronology, not on the reporting data.
+## Sources:
+##   nangade 2018-11: attack on Chicuaia Velha, 12 killed (VOA/AFP, 25 Nov 2018)
+##   nangade 2020-02: attacks on Litingina and Chicuaia Nova (Carta de Mocambique,
+##                    via Club of Mozambique, 17 Feb 2020)
+##   meluco  2020-02: attack on Nangololo, 15 Feb 2020 (same article)
+##   meluco  2020-06: attack on Imbada, 3 Jun 2020 (ACLED Cabo Ligado Weekly,
+##                    1-7 June 2020)
+## With them, all seven core districts have insurgent attacks recorded before
+## the end of the conflict window (August 2020).
+CONFLICT_EVENTS <- tibble::tribble(
+  ~Distrito,            ~fecha,        ~date_certainty,  ~event_type,
+  "mocimboa da praia",  "2017-10-01",  "month_known",    "first_attack",
+  "nangade",            "2018-11-01",  "month_known",    "attack",
+  "nangade",            "2020-02-01",  "month_known",    "attack",
+  "meluco",             "2020-02-01",  "month_known",    "attack",
+  "meluco",             "2020-06-01",  "month_known",    "attack",
+  "mocimboa da praia",  "2020-03-01",  "month_known",    "brief_occupation",
+  "quissanga",          "2020-03-01",  "month_known",    "brief_occupation",
+  "muidumbe",           "2020-04-01",  "month_known",    "occupation",
+  "macomia",            "2020-05-01",  "month_known",    "occupation",
+  "ancuabe",            "2020-02-01",  "month_approx",   "peripheral_incursion",
+  "metuge",             "2020-02-01",  "month_approx",   "peripheral_incursion",
+  "mocimboa da praia",  "2020-08-01",  "month_known",    "full_control",
+  "ibo",                "2020-10-01",  "month_known",    "island_attack_matemo",
+  "palma",              "2020-12-31",  "day_exact",      "lng_attack",
+  "palma",              "2021-03-24",  "day_exact",      "major_attack",
+  "mocimboa da praia",  "2021-08-08",  "day_exact",      "recapture",
+  "nangade",            "2022-01-01",  "month_approx",   "active_theatre",
+  "meluco",             "2022-02-01",  "month_known",    "attacks",
+  "ancuabe",            "2022-01-01",  "month_approx",   "new_southern_theatre",
+  "chiure",             "2022-01-01",  "month_approx",   "new_southern_theatre",
+  "namuno",             "2022-06-01",  "month_approx",   "peripheral_incursion",
+  "balama",             "2022-06-01",  "month_approx",   "peripheral_incursion",
+  "nangade",            "2022-10-01",  "month_known",    "health_centre_attack",
+  "muidumbe",           "2023-04-01",  "month_known",    "facility_destruction"
+) %>% dplyr::mutate(fecha = as.Date(fecha), Provincia = "cabo delgado")
+
+## District tiers. Own classification from the chronology above.
+DISTRICT_TIER <- tibble::tribble(
+  ~Distrito,            ~tier,
+  "mocimboa da praia",  "core",
+  "palma",              "core",
+  "muidumbe",           "core",
+  "macomia",            "core",
+  "meluco",             "core",
+  "nangade",            "core",
+  "quissanga",          "core",
+  "ancuabe",            "peripheral",
+  "metuge",             "peripheral",
+  "chiure",             "peripheral",
+  "namuno",             "peripheral",
+  "balama",             "peripheral",
+  "montepuez",          "peripheral",
+  "cidade de pemba",    "no_conflict",
+  "mecufi",             "no_conflict"
+)
+
+## WINDOW CONVENTION for every window in this section (conflict, crisis,
+## cyclones, campaigns, COVID): `ini` is the FIRST month and `fin` the LAST month
+## INCLUDED, because district_excess() builds seq(ini, fin, by = "month").
+##
+## Cyclone window: the month of landfall and the following month, because the
+## disruption to services can last several weeks.
+##
+## CYCLONE DISTRICTS: the district-level impact records of INGD compiled by
+## OCHA Mozambique ("Mozambique: Impact of Cyclones", HDX), one sheet per
+## storm. Treated districts: people affected > 0 (the source's own definition
+## of affected). Not tested: Gezani (2026, after the study period). Dineo (Feb 2017) is run
+## but cannot be evaluated: the data start in January 2017, so there are no
+## earlier years to compare with. Two sheets combine events that cannot be
+## separated by district: "IDAI and TS - 2019" (Idai with a tropical storm; the
+## Idai window is used) and "Freddy - 2023" (both landfalls; the window covers
+## both). Dumako (Feb 2022) and Honde (2025) are not in the source.
+## `word` finds the sheet if a later download renames it.
+CYCLONE_HDX <- tibble::tribble(
+  ~case,           ~sheet,                          ~word,      ~ini,         ~fin,         ~exclude_core, ~note,
+  "Dineo_2017",    "Cyclone DINEO - 2017",          "Dineo",    "2017-02-01", "2017-03-01", TRUE,  "landfall 15 Feb 2017; no earlier years in the data to compare with",
+  "Idai_2019",     "Cyclone IDAI and TS - 2019",    "Idai",     "2019-03-01", "2019-04-01", TRUE,  "the sheet combines Idai with a tropical storm; Idai window (landfall 14 Mar 2019)",
+  "Kenneth_2019",  "Cyclone Kenneth - 2019",        "Kenneth",  "2019-04-01", "2019-05-01", TRUE,  "the core conflict districts it affected are excluded, as in every cyclone test",
+  "Chalane_2020",  "Tropical Storm Chalane - 2020", "Chalane",  "2020-12-01", "2021-01-01", TRUE,  "landfall 30 Dec 2020 in Muanza, three weeks before Eloise",
+  "Eloise_2021",   "Cyclone Eloise - 2021",         "Eloise",   "2021-01-01", "2021-02-01", TRUE,  "",
+  "Ana_2022",      "Tropical Storm Ana - 2022",     "Ana",      "2022-01-01", "2022-02-01", TRUE,  "",
+  "Gombe_2022",    "Cyclone Gombe - 2022",          "Gombe",    "2022-03-01", "2022-04-01", TRUE,  "",
+  "Freddy_2023",   "Cyclone Freddy - 2023",         "Freddy",   "2023-02-01", "2023-04-01", TRUE,  "both landfalls (24 Feb and 11 Mar 2023) in one sheet; the window covers both",
+  "Filipo_2024",   "Tropical Storm Filipo - 2024",  "Filipo",   "2024-03-01", "2024-04-01", TRUE,  "",
+  "Chido_2024",    "Cyclone Chido 2024",            "Chido",    "2024-12-01", "2025-01-01", TRUE,  "inside the post-electoral unrest window",
+  "Dikeledi_2025", "Cyclone Dikeledi 2025",         "Dikeledi", "2025-01-01", "2025-02-01", TRUE,  "",
+  "Jude_2025",     "Cyclone Jude 2025",             "Jude",     "2025-03-01", "2025-04-01", TRUE,  "")
+
+## The seven core conflict districts are excluded from both groups in EVERY
+## cyclone comparison (exclude_core), as in the COVID-19 test: their reporting
+## follows the conflict (a plateau of gaps from 2020 that falls again later),
+## and any storm whose provinces include Cabo Delgado would otherwise inherit
+## that trend. With them in, Jude (March 2025) comes out "significant" for
+## structural gaps only because the core districts sit in its control group.
+
+## Names in the source and in the case data are written differently ("Cidade de
+## Quelimane" / "quelimane", "Nampula" / "nampula cidade", "Mossurizi" /
+## "mossurize"). Both sides are normalised (accents, "_", "-", "cidade de"
+## removed); then the aliases below; then, if still unmatched, a district of the
+## same province one letter apart, if there is exactly one. Every match that is
+## not exact is printed, and every unmatched name too.
+ALIAS_HDX <- c(kamubukwane = "mamubukwana", kanhaca = "kanyaka", nlhamankulo = "nhlamakulu",
+               molundo = "molumbo")
+
+norm_prov_hdx <- function(x) {
+  x <- tolower(stringi::stri_trans_general(as.character(x), "Latin-ASCII"))
+  x <- trimws(gsub("\\s+", " ", gsub("_", " ", x)))
+  dplyr::case_when(x %in% c("maputo cidade", "cidade de maputo", "maputo city") ~ "cidade de maputo",
+                   x %in% c("maputo", "maputo provincia", "maputo province")   ~ "maputo provincia",
+                   TRUE ~ x)
+}
+norm_nome_hdx <- function(x) {
+  x <- tolower(stringi::stri_trans_general(as.character(x), "Latin-ASCII"))
+  x <- gsub("[_-]", " ", x)
+  x <- gsub("\\bcidade d[aeo] ", " ", x)
+  x <- gsub("\\bcidade\\b", " ", x)
+  x <- gsub("[^a-z ]", "", x)
+  trimws(gsub("\\s+", " ", x))
+}
+
+leer_ciclones_hdx <- function(ruta, eventos) {
+  if (!file.exists(ruta))
+    stop("Cyclone impact file not found: ", ruta, "\nDownload 'Mozambique: Impact of ",
+         "Cyclones' (OCHA Mozambique, HDX) and set ruta_ciclones_hdx in the configuration chunk.",
+         call. = FALSE)
+  hojas <- readxl::excel_sheets(ruta)
+  dplyr::bind_rows(lapply(seq_len(nrow(eventos)), function(i) {
+    h <- eventos$sheet[i]
+    if (!h %in% hojas) {
+      cand <- hojas[grepl(paste0("\\b", eventos$word[i], "\\b"), hojas, ignore.case = TRUE)]
+      if (length(cand) != 1)
+        stop("No single sheet for ", eventos$case[i], " in ", basename(ruta), call. = FALSE)
+      h <- cand
+    }
+    raw <- as.data.frame(readxl::read_excel(ruta, sheet = h, col_names = FALSE,
+                                            col_types = "text", .name_repair = "minimal"),
+                         stringsAsFactors = FALSE)
+    cab_ok <- apply(raw, 1, function(r) any(tolower(trimws(r)) %in% c("district", "distrito"), na.rm = TRUE))
+    fila <- which(cab_ok)[1]
+    if (is.na(fila)) stop("No header row in sheet ", h, call. = FALSE)
+    cab <- tolower(trimws(gsub("\\s+", " ", as.character(unlist(raw[fila, ])))))
+    ip  <- which(startsWith(cab, "prov"))[1]
+    idd <- which(cab %in% c("district", "distrito"))[1]
+    ipa <- which(cab == "people affected")[1]
+    ihf <- which(startsWith(cab, "health facilities"))[1]
+    cuerpo <- raw[-seq_len(fila), , drop = FALSE]
+    num <- function(x) { v <- suppressWarnings(as.numeric(x)); ifelse(is.na(v), 0, v) }
+    tibble::tibble(case = eventos$case[i], sheet = h,
+                   prov_hdx = cuerpo[[ip]], district_hdx = cuerpo[[idd]],
+                   people = num(cuerpo[[ipa]]),
+                   hf = if (is.na(ihf)) 0 else num(cuerpo[[ihf]])) %>%
+      dplyr::filter(!is.na(district_hdx), nzchar(trimws(district_hdx)),
+                    !grepl("blank|total", district_hdx, ignore.case = TRUE),
+                    !is.na(prov_hdx), !grepl("blank|total", prov_hdx, ignore.case = TRUE)) %>%
+      dplyr::mutate(prov = norm_prov_hdx(prov_hdx), n = norm_nome_hdx(district_hdx))
+  }))
+}
+
+casar_distritos_hdx <- function(hdx, tri) {
+  dd <- tri %>% dplyr::distinct(Provincia, Distrito) %>%
+    dplyr::mutate(n = norm_nome_hdx(Distrito))
+  otra <- c("cidade de maputo" = "maputo provincia", "maputo provincia" = "cidade de maputo")
+  m <- t(vapply(seq_len(nrow(hdx)), function(i) {
+    pv <- hdx$prov[i]; nm <- hdx$n[i]
+    for (p in c(pv, if (pv %in% names(otra)) otra[[pv]])) {
+      c0 <- dd[dd$Provincia == p, ]
+      hit <- c0$Distrito[c0$n == nm]
+      if (length(hit) == 1) return(c(p, hit, if (p == pv) "exact" else "exact, other Maputo province"))
+      if (nm %in% names(ALIAS_HDX)) {
+        hit <- c0$Distrito[c0$n == ALIAS_HDX[[nm]]]
+        if (length(hit) == 1) return(c(p, hit, "alias"))
+      }
+    }
+    c0 <- dd[dd$Provincia == pv, ]
+    if (nrow(c0)) {
+      dist <- utils::adist(nm, c0$n)[1, ]
+      if (sum(dist == 1) == 1) return(c(pv, c0$Distrito[dist == 1], "one letter apart"))
+    }
+    c(NA_character_, NA_character_, "NOT MATCHED")
+  }, character(3)))
+  hdx %>% dplyr::mutate(Provincia = m[, 1], Distrito = m[, 2], match = m[, 3])
+}
+
+## Health worker strikes (national, so tested like COVID-19:
+## placebo in time). 2023: the Medical Association (AMM) struck from 10 July and
+## interrupted the strike on 23 August 2023 (Club of Mozambique); APSUSM, the
+## union of the other health professionals, struck alongside and both suspended
+## on 28 August 2023 (Crisis24). 2024: APSUSM struck from 29 April 2024 (Lusa),
+## continued through May (Crisis24, 3 May 2024) and suspended the strike on
+## 30 May 2024 (Crisis24, update 10, 30 May 2024; the 30-day extension announced
+## on 28 May did not go ahead). Adherence is not documented: neither the union
+## nor the ministry gave reliable figures.
+## Window = the two months whose monthly forms were collected or due during the
+## strike: Jul-Aug 2023; Apr-May 2024 (April forms due in May, May collected
+## during the strike).
+STRIKE_WINDOWS <- list(
+  Strike_2023 = c("2023-07-01", "2023-08-01"),
+  Strike_2024 = c("2024-04-01", "2024-05-01"))
+
+## Mass malaria campaigns (IRS, SMC, MDA, PMC).
+## Source: the PNCM district-level intervention and event inventory. IRS runs
+## in four annual waves from 2022 to 2025.
+##
+## Manjacaze, Massinga and Maxixe share IDENTICAL IRS windows in every one
+## of the four waves, so they are pooled into one 3-district wave per year
+## (evaluable). Magude's IRS calendar is genuinely different (narrower, and
+## 2023 is a single month) and is kept as its own 1-district series rather
+## than forced into the same window. SMC in Nampula (Mecuburi, Malema) and
+## SMC in Cuamba (Niassa) share the exact Dec 2024-Mar 2025 window and are
+## pooled the same way (3 districts, evaluable); the 2022 and 2023 Nampula
+## SMC waves have no matching wave elsewhere and stay single-province.
+##
+## Caveat that applies to every wave below that recurs annually (IRS, SMC):
+## the lag-year comparator (1-2 years earlier) can itself fall inside an
+## earlier wave of the SAME campaign. If so the "control" years are not
+## campaign-free, which biases the excess estimate towards zero -- i.e.
+## towards NOT finding an effect. There is no campaign-free baseline period
+## in this panel to substitute, so the bias is documented rather than
+## corrected, and it should be reported alongside any significant wave.
+## Manjacaze is written "mandlakazi" in the case data (and in the population
+## and shapefile recodes); every spelling is listed so the match works
+## whichever one the data use.
+TOKENS_MANDLAKAZI <- c("manjacaze", "mandlakazi", "mandlakaze", "mandlacaze")
+
+MALARIA_CAMPAIGNS <- list(
+  "IRS_2022" = list(
+    ini = "2022-10-01", fin = "2023-01-01", lag_years = c(1, 2),
+    zones = list(
+      list(provincia = "gaza",      tokens = TOKENS_MANDLAKAZI),
+      list(provincia = "inhambane", tokens = c("massinga", "maxixe")))),
+
+  "IRS_2023" = list(
+    ini = "2023-11-01", fin = "2024-02-01", lag_years = c(1, 2),
+    zones = list(
+      list(provincia = "gaza",      tokens = TOKENS_MANDLAKAZI),
+      list(provincia = "inhambane", tokens = c("massinga", "maxixe")))),
+
+  "IRS_2024" = list(
+    ini = "2024-10-01", fin = "2024-12-01", lag_years = c(1, 2),
+    zones = list(
+      list(provincia = "gaza",      tokens = TOKENS_MANDLAKAZI),
+      list(provincia = "inhambane", tokens = c("massinga", "maxixe")))),
+
+  "IRS_2025" = list(
+    ini = "2025-10-01", fin = "2025-12-01", lag_years = c(1, 2),
+    zones = list(
+      list(provincia = "gaza",      tokens = TOKENS_MANDLAKAZI),
+      list(provincia = "inhambane", tokens = c("massinga", "maxixe")))),
+
+  ## Magude's own IRS calendar -- narrower than the three districts above,
+  ## kept separate rather than forced onto their window. Inventory: Oct-Nov
+  ## 2022, Nov 2023, Oct-Nov 2024, Oct-Nov 2025.
+  "IRS_Magude_2022" = list(
+    ini = "2022-10-01", fin = "2022-11-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "maputo provincia", tokens = c("magude")))),
+
+  "IRS_Magude_2023" = list(
+    ini = "2023-11-01", fin = "2023-11-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "maputo provincia", tokens = c("magude")))),
+
+  "IRS_Magude_2024" = list(
+    ini = "2024-10-01", fin = "2024-11-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "maputo provincia", tokens = c("magude")))),
+
+  "IRS_Magude_2025" = list(
+    ini = "2025-10-01", fin = "2025-11-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "maputo provincia", tokens = c("magude")))),
+
+  "SMC_JanMar_2022" = list(
+    ini = "2022-01-01", fin = "2022-03-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "nampula", tokens = c("mecuburi", "malema")))),
+
+  ## PROVINCE-WIDE FROM THE 2022-23 SEASON, SO NOT TESTABLE.
+  ## The inventory lists only Mecuburi and Malema, which was true of the
+  ## 2020-22 pilot. From January 2023 SMC was delivered in ALL 23 districts of
+  ## Nampula (Malaria Consortium with the NMCP: "all 23 districts in Nampula
+  ## province", Jan-Apr 2023, and again in the 2023-24 and 2024-25 seasons).
+  ## The other districts of Nampula were therefore also receiving the campaign,
+  ## so they are not a control group, and the within-province design cannot be
+  ## applied. Reported with the reason instead of tested.
+  "SMC_JanMar_2023" = list(
+    ini = "2023-01-01", fin = "2023-03-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "nampula", tokens = c("mecuburi", "malema"))),
+    no_control = "SMC covered all 23 districts of Nampula in Jan-Apr 2023 (Malaria Consortium / NMCP): no uncontaminated control group in the province"),
+
+  "SMC_JanMar_2024" = list(
+    ini = "2024-01-01", fin = "2024-03-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "nampula", tokens = c("mecuburi", "malema"))),
+    no_control = "SMC covered all 23 districts of Nampula in the 2023-24 season: no uncontaminated control group in the province"),
+
+  ## Nampula's fourth SMC wave and Cuamba's only SMC wave share the exact
+  ## same window (Dec 2024-Mar 2025). The rest of Nampula was also receiving
+  ## SMC, so it is no control group, and Cuamba alone cannot be tested: the
+  ## wave is reported untested.
+  "SMC_Dec2024_Mar2025" = list(
+    ini = "2024-12-01", fin = "2025-03-01", lag_years = c(1, 2),
+    zones = list(
+      list(provincia = "nampula", tokens = c("mecuburi", "malema")),
+      list(provincia = "niassa",  tokens = c("cuamba"))),
+    no_control = "SMC covered all 23 districts of Nampula in the 2024-25 season, so the Nampula control group was also receiving the campaign; the Niassa component is a single district (Cuamba)"),
+
+  ## The inventory gives Dec 2022-Mar 2023 for this wave.
+  "MDA_Manjacaze_2022_2023" = list(
+    ini = "2022-12-01", fin = "2023-03-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "gaza", tokens = TOKENS_MANDLAKAZI))),
+
+  ## PMC waves: each covers a single district, so both come out NOT EVALUABLE
+  ## on their own; they count in the pooled test.
+  "PMC_Massinga_2022_2024" = list(
+    ini = "2022-12-01", fin = "2024-12-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "inhambane", tokens = c("massinga")))),
+
+  "PMC_Chemba_2024_2025" = list(
+    ini = "2024-03-01", fin = "2025-12-01", lag_years = c(1, 2),
+    zones = list(list(provincia = "sofala", tokens = c("chemba"))))
+)
+
+
+## Conflict core districts and the conflict window. The window comes from the
+## external chronology (CONFLICT_EVENTS; ACLED Cabo Ligado), not from the data:
+## first occupation of a district headquarters (Mocimboa da Praia, 23 Mar 2020;
+## Quissanga, 25 Mar 2020) to the fall of Mocimboa da Praia port (12 Aug 2020).
+CONFLICT_CORE   <- c("mocimboa da praia", "palma", "muidumbe", "macomia",
+                     "meluco", "nangade", "quissanga")
+CONFLICT_WINDOW <- c("2020-03-01", "2020-08-01")
+
+## 2024-25 post-electoral unrest: felt across the whole country, so it is
+## tested like COVID-19 and the strikes (all districts, against the other
+## windows of the same length). Main window: the most intense phase, in Maputo
+## and the main cities, from late October 2024 to late January 2025. The
+## protests went on, at lower intensity, until the Chapo-Mondlane agreement of
+## 23-24 March 2025, so the whole period is tested as a sensitivity analysis.
+CRISIS_WINDOW      <- c("2024-10-01", "2025-01-01")
+CRISIS_WINDOW_FULL <- c("2024-10-01", "2025-03-01")
+## The whole-period test is slow (one more set of placebo windows) and is not
+## reported in the manuscript, so it is off by default. Set to TRUE to run it;
+## the result is then written to the sheet `whole_period`.
+RUN_CRISIS_FULL_PERIOD <- FALSE
+
+N_PERM <- 2000
+set.seed(20260902)
+campanas_sin_control <- names(MALARIA_CAMPAIGNS)[vapply(MALARIA_CAMPAIGNS,
+  function(cfg) !is.null(cfg$no_control), logical(1))]
+cat("External reference data loaded:",
+    nrow(CONFLICT_EVENTS), "conflict events |",
+    nrow(CYCLONE_HDX), "cyclone sheets |",
+    length(MALARIA_CAMPAIGNS) - length(campanas_sin_control), "of",
+    length(MALARIA_CAMPAIGNS), "campaign waves with a possible control group\n")
+if (length(campanas_sin_control))
+  cat("Campaign waves reported but not tested (no uncontaminated control):",
+      paste(campanas_sin_control, collapse = "; "), "\n")
+```
+
+### E2 · Monthly panel used by every test
+
+Two definitions matter and are easy to confuse.
+
+* `fuera_operacion` marks months **outside** the facility's operating lifetime —
+  before it opened or after it closed. It is never imputed, and no facility in
+  the country shows the pattern data → `fuera_operacion` → data, so it cannot
+  represent a temporary closure.
+* `inactive_structural` marks months where the facility **existed and was
+  operating but reported nothing**. That is the variable that measures
+  disruption, and it is the one used here.
+
+The denominator matters as much as the numerator: percentages are computed over
+facilities within their operating lifetime, so a facility that had not yet
+opened does not dilute the rate.
+
+```{r triangulation-panel}
+triangulation_panel <- function(df_n3, tol = 1e-8) {
+  ages <- c("m", "M")
+  dplyr::bind_rows(lapply(ages, function(ag) {
+    ina <- paste0("inactive_structural_", ag)
+    fue <- paste0("fuera_operacion_",     ag)
+    n1  <- paste0("N1", ag)
+    n2  <- paste0("N2", ag)
+    imp <- paste0("gap_imputed_", ag)
+    df_n3 %>% dplyr::transmute(
+      Provincia, Distrito, US,
+      Fecha    = as.Date(Fecha),
+      age      = ifelse(ag == "m", "u5", "5+"),
+      in_life  = !dplyr::coalesce(.data[[fue]], FALSE),
+      gap      = dplyr::coalesce(.data[[ina]], FALSE) &
+                 !dplyr::coalesce(.data[[fue]], FALSE),
+      imputed  = dplyr::coalesce(.data[[imp]], FALSE),
+      has_data = !is.na(.data[[n1]]) & !is.na(.data[[n2]]),
+      corrected = !is.na(.data[[n1]]) & !is.na(.data[[n2]]) &
+                  abs(.data[[n2]] - .data[[n1]]) > tol)
+  }))
+}
+
+tri <- triangulation_panel(df_n3)
+cat(sprintf("Panel: %d facility-month-age rows | %d within operating lifetime\n",
+            nrow(tri), sum(tri$in_life)))
+```
+
+### E3 · Temporal alignment with the conflict chronology
+
+For each district in Cabo Delgado, the *onset* is the first month in which at
+least 25% of its operating facilities report nothing (Results, Disruptions
+associated with reporting gaps: the districts that crossed this threshold in
+2020).
+
+```{r triangulation-test1}
+district_panel <- function(tri, provincia = NULL) {
+  d <- tri %>% dplyr::filter(age == "u5")
+  if (!is.null(provincia)) d <- d %>% dplyr::filter(Provincia == provincia)
+  d %>%
+    dplyr::group_by(Provincia, Distrito, Fecha) %>%
+    dplyr::summarise(
+      n_in_life = dplyr::n_distinct(US[in_life]),
+      n_gap     = dplyr::n_distinct(US[gap]),
+      .groups = "drop") %>%
+    dplyr::mutate(pct_gap = ifelse(n_in_life > 0, 100 * n_gap / n_in_life, NA_real_))
+}
+
+temporal_alignment <- function(tri, threshold = 25) {
+
+  panel <- district_panel(tri, "cabo delgado")
+
+  onset <- panel %>%
+    dplyr::filter(!is.na(pct_gap), pct_gap >= threshold) %>%
+    dplyr::group_by(Distrito) %>%
+    dplyr::summarise(onset = min(Fecha), .groups = "drop")
+
+  events <- CONFLICT_EVENTS %>%
+    dplyr::group_by(Distrito) %>%
+    dplyr::summarise(event = min(fecha),
+                     event_type = event_type[which.min(fecha)], .groups = "drop")
+
+  res <- panel %>% dplyr::distinct(Distrito) %>%
+    dplyr::left_join(onset,  by = "Distrito") %>%
+    dplyr::left_join(events, by = "Distrito") %>%
+    dplyr::left_join(DISTRICT_TIER, by = "Distrito") %>%
+    dplyr::mutate(
+      tier     = ifelse(is.na(tier), "unclassified", tier),
+      lag_months = round(as.numeric(onset - event) / 30.44, 1)) %>%
+    dplyr::arrange(tier, onset)
+
+  cat(sprintf("\n=== E3 - temporal alignment (threshold %d%% of facilities) ===\n",
+              threshold))
+  print(as.data.frame(res %>% dplyr::transmute(
+    Distrito, tier,
+    onset = format(onset, "%Y-%m"),
+    event = format(event, "%Y-%m"), event_type, lag_months)))
+
+  crossed <- res %>% dplyr::filter(!is.na(onset))
+  cat(sprintf("\nDistricts crossing the threshold at any point: %d of %d\n",
+              nrow(crossed), nrow(res)))
+  cat(sprintf("  of which classified as core: %d of %d core districts\n",
+              sum(crossed$tier == "core"), sum(res$tier == "core")))
+  cat("  onsets among core districts range from ",
+      format(min(crossed$onset[crossed$tier == "core"]), "%Y-%m"), " to ",
+      format(max(crossed$onset[crossed$tier == "core"]), "%Y-%m"), "\n", sep = "")
+  cat(sprintf("  districts outside the core that ever cross it: %d\n",
+              sum(crossed$tier != "core")))
+
+  cat("\nEdge check -- districts whose onset is the first month of the panel: ")
+  cat(sum(format(res$onset, "%Y-%m") == format(min(panel$Fecha), "%Y-%m"),
+          na.rm = TRUE), "\n")
+
+  write_xlsx(res, file.path(DIRS$imp_tables, "Table_Triangulation_L3_Onsets.xlsx"))
+  cat("OK Table_Triangulation_L3_Onsets.xlsx\n")
+
+  invisible(list(panel = panel, res = res))
+}
+
+t_l3 <- temporal_alignment(tri)
+```
+
+### E4 · Spatial specificity
+
+Share of facility-months in structural gaps by group and, within Cabo
+Delgado, by district (Results, Disruptions associated with reporting gaps:
+Metuge had none).
+
+```{r triangulation-test2}
+spatial_specificity <- function(tri) {
+  per_us <- tri %>%
+    dplyr::filter(age == "u5") %>%
+    dplyr::group_by(Provincia, Distrito, US) %>%
+    dplyr::summarise(
+      months_in_life = sum(in_life),
+      pct_gap = ifelse(sum(in_life) > 0, 100 * sum(gap) / sum(in_life), NA_real_),
+      .groups = "drop") %>%
+    dplyr::left_join(DISTRICT_TIER, by = "Distrito") %>%
+    dplyr::mutate(group = dplyr::case_when(
+      Provincia == "cabo delgado" & !is.na(tier) ~ tier,
+      Provincia == "cabo delgado"                ~ "unclassified",
+      TRUE                                       ~ "rest of country"))
+
+  summary_tbl <- per_us %>%
+    dplyr::group_by(group) %>%
+    dplyr::summarise(
+      n_facilities = dplyr::n(),
+      mean_pct_gap   = round(mean(pct_gap, na.rm = TRUE), 1),
+      median_pct_gap = round(median(pct_gap, na.rm = TRUE), 1),
+      .groups = "drop") %>%
+    dplyr::arrange(dplyr::desc(mean_pct_gap))
+
+  by_district_cd <- per_us %>%
+    dplyr::filter(Provincia == "cabo delgado") %>%
+    dplyr::group_by(Distrito, tier) %>%
+    dplyr::summarise(n_facilities = dplyr::n(),
+                     mean_pct_gap = round(mean(pct_gap, na.rm = TRUE), 1),
+                     .groups = "drop") %>%
+    dplyr::arrange(dplyr::desc(mean_pct_gap))
+
+  cat("\n=== E4 - spatial specificity ===\n")
+  print(as.data.frame(summary_tbl))
+  cat("\nWithin Cabo Delgado, by district:\n")
+  print(as.data.frame(by_district_cd))
+
+  write_xlsx(summary_tbl,
+             file.path(DIRS$imp_tables, "Table_Triangulation_L4_ByGroup.xlsx"))
+  write_xlsx(by_district_cd,
+             file.path(DIRS$imp_tables, "Table_Triangulation_L4_CaboDelgado.xlsx"))
+  cat("OK Table_Triangulation_L4_ByGroup.xlsx\n")
+  cat("OK Table_Triangulation_L4_CaboDelgado.xlsx\n")
+
+  invisible(list(per_us = per_us, summary = summary_tbl, by_district = by_district_cd))
+}
+
+t_l4 <- spatial_specificity(tri)
+```
+
+### E5 · Candidate disruptions, one engine
+
+`district_excess()` computes, for one district, the difference between the
+share of facility-months corrected during the event window and the share in the
+**same calendar months of earlier years**. Using earlier years only — rather
+than all other years — matters: where a series has a permanent level shift, as
+Cabo Delgado does after 2020, an all-years mean makes a pre-shift event look
+spuriously negative.
+
+`permutation_test()` then shuffles the treated / untreated label 2,000 times.
+Permutation rather than Wilcoxon: with many districts at exactly zero excess, a
+rank test loses most of its power (in a controlled test on synthetic data,
+Wilcoxon returned p = 0.21 where permutation returned p = 0.002 on an eightfold
+difference in means).
+
+```{r triangulation-engine}
+## `ini` and `fin` are the first and the last month INCLUDED in the window.
+district_excess <- function(tri, ini, fin, var, lag_years = c(1, 2),
+                            province_filter = NULL) {
+  d <- tri %>% dplyr::filter(in_life)
+  if (!is.null(province_filter))
+    d <- d %>% dplyr::filter(Provincia %in% province_filter)
+
+  base <- d %>%
+    dplyr::group_by(Provincia, Distrito, Fecha) %>%
+    dplyr::summarise(
+      n = if (var == "corrected") sum(has_data) else dplyr::n(),
+      k = sum(.data[[var]], na.rm = TRUE), .groups = "drop") %>%
+    dplyr::mutate(pct = ifelse(n > 0, 100 * k / n, NA_real_))
+
+  target_months <- seq(as.Date(ini), as.Date(fin), by = "month")
+  control_months <- as.Date(unlist(lapply(lag_years, function(k) {
+    start_k <- seq(as.Date(ini), by = paste(-12 * k, "months"), length.out = 2)[2]
+    as.character(seq(start_k, by = "month", length.out = length(target_months)))
+  })))
+
+  base %>%
+    dplyr::group_by(Provincia, Distrito) %>%
+    dplyr::summarise(
+      obs    = mean(pct[Fecha %in% target_months],  na.rm = TRUE),
+      ctrl   = mean(pct[Fecha %in% control_months], na.rm = TRUE),
+      n_obs  = sum(Fecha %in% target_months),
+      n_ctrl = sum(Fecha %in% control_months),
+      .groups = "drop") %>%
+    dplyr::filter(n_obs > 0, n_ctrl > 0, is.finite(obs), is.finite(ctrl)) %>%
+    dplyr::mutate(excess = obs - ctrl)
+}
+
+## Resolve a list of per-province token sets into the exact districts present
+## in the data. Returns province||district keys, so that two districts with the
+## same name in different provinces are never confused.
+resolve_zones <- function(tri, zones) {
+  keys <- unlist(lapply(zones, function(z) {
+    dd <- tri %>% dplyr::filter(Provincia == z$provincia) %>%
+      dplyr::distinct(Distrito) %>% dplyr::pull()
+    if (length(dd) == 0) return(character(0))
+    matched <- dd[Reduce(`|`, lapply(z$tokens, function(t)
+      grepl(t, dd, fixed = TRUE)))]
+    if (length(matched) == 0) return(character(0))
+    paste(z$provincia, matched, sep = "||")
+  }))
+  unique(keys)
+}
+
+zone_provinces <- function(zones) unique(vapply(zones, function(z) z$provincia,
+                                                character(1)))
+
+permutation_test <- function(d, treated, within_province = FALSE) {
+  d <- d %>% dplyr::mutate(treated = treated)
+  if (within_province) {
+    # Shuffling inside a province is only meaningful where the province has
+    # both groups. Provinces that are entirely one group are dropped and
+    # reported separately, not silently averaged in.
+    both <- d %>% dplyr::group_by(Provincia) %>%
+      dplyr::summarise(ok = any(treated) & any(!treated), .groups = "drop") %>%
+      dplyr::filter(ok) %>% dplyr::pull(Provincia)
+    d <- d %>% dplyr::filter(Provincia %in% both)
+  }
+  g  <- d %>% dplyr::filter(treated)
+  ng <- d %>% dplyr::filter(!treated)
+  if (nrow(g) < 3 || nrow(ng) < 3)
+    return(list(ok = FALSE, n_g = nrow(g), n_ng = nrow(ng)))
+
+  obs_dif <- mean(g$excess) - mean(ng$excess)
+  ## Permutation in base R (dplyr inside 2,000 repetitions is slow): the label is shuffled within each province when
+  ## within_province is TRUE, over all districts otherwise.
+  ex <- d$excess; tr <- d$treated
+  grupos <- if (within_province) split(seq_len(nrow(d)), d$Provincia) else list(seq_len(nrow(d)))
+  null <- replicate(N_PERM, {
+    t2 <- tr
+    for (ix in grupos) t2[ix] <- tr[ix][sample.int(length(ix))]
+    mean(ex[t2]) - mean(ex[!t2])
+  })
+  null <- null[is.finite(null)]
+  list(ok = TRUE, n_g = nrow(g), n_ng = nrow(ng),
+       exc_g = mean(g$excess), exc_ng = mean(ng$excess), dif = obs_dif,
+       p = (1 + sum(abs(null) >= abs(obs_dif))) / (1 + length(null)))
+}
+```
+
+```{r triangulation-positive-control}
+## E5a - POSITIVE CONTROL: the conflict itself.
+## Not a hypothesis to be discarded: the check that the engine detects a real
+## effect, using exactly the test applied to the alternatives below.
+d_conf <- district_excess(tri, CONFLICT_WINDOW[1], CONFLICT_WINDOW[2],
+                          "gap", lag_years = c(1, 2, 3))
+r_conflict <- permutation_test(d_conf, d_conf$Distrito %in% CONFLICT_CORE)
+
+cat("\n=== E5a - positive control: armed conflict, Cabo Delgado ===\n")
+if (r_conflict$ok)
+  cat(sprintf("  core (n=%d) excess %+.2f pp | rest (n=%d) excess %+.2f pp | diff %+.2f | p = %.4f\n",
+              r_conflict$n_g, r_conflict$exc_g, r_conflict$n_ng,
+              r_conflict$exc_ng, r_conflict$dif, r_conflict$p))
+
+```
+
+```{r triangulation-cyclones}
+## E5b - HYPOTHESIS: tropical cyclones.
+## From the INGD/OCHA district records (CYCLONE_HDX): treated = districts with people affected; control = every
+## other district of the same provinces, in the same window, against the same
+## calendar months of earlier years. Each set of tests starts from its own
+## seed, so adding or removing a test elsewhere in this section does not move
+## these p values.
+ventana_txt <- function(ini, fin) paste(format(as.Date(ini), "%Y-%m"), "to", format(as.Date(fin), "%Y-%m"))
+
+test_evento <- function(case, keys, provs, excl, ini, fin, note = NULL, lag_years = c(1, 2)) {
+  pool <- tri %>% dplyr::filter(Provincia %in% provs) %>% dplyr::distinct(Provincia, Distrito)
+  cat(sprintf("\n-- %s -- %s | provinces: %s\n", case, ventana_txt(ini, fin),
+              paste(provs, collapse = ", ")))
+  cat(sprintf("   treated: %d of %d districts in those provinces: %s\n", length(keys), nrow(pool),
+              paste(sub(".*\\|\\|", "", keys), collapse = " | ")))
+  if (length(excl))
+    cat(sprintf("   excluded from both groups: %s\n", paste(sub(".*\\|\\|", "", excl), collapse = " | ")))
+  if (!is.null(note) && nzchar(note)) cat(sprintf("   note: %s\n", note))
+  if (length(keys) == 0) { cat("   [!] no treated district\n"); return(NULL) }
+  dplyr::bind_rows(lapply(c("gap", "corrected"), function(v) {
+    d <- district_excess(tri, ini, fin, v, lag_years = lag_years, province_filter = provs)
+    if (length(excl)) d <- d %>% dplyr::filter(!paste(Provincia, Distrito, sep = "||") %in% excl)
+    r <- permutation_test(d, paste(d$Provincia, d$Distrito, sep = "||") %in% keys)
+    if (!r$ok) {
+      cat(sprintf("   [%s] NOT EVALUABLE -- %d treated / %d control districts\n", v, r$n_g, r$n_ng))
+      return(tibble::tibble(case = case, variable = v, n_hit = r$n_g, excess_hit = NA_real_,
+                            n_not = r$n_ng, excess_not = NA_real_, diff = NA_real_, p = NA_real_))
+    }
+    cat(sprintf("   [%s] hit %+.2f pp | not hit %+.2f pp | diff %+.2f | p = %.4f\n",
+                v, r$exc_g, r$exc_ng, r$dif, r$p))
+    tibble::tibble(case = case, variable = v, n_hit = r$n_g, excess_hit = round(r$exc_g, 3),
+                   n_not = r$n_ng, excess_not = round(r$exc_ng, 3),
+                   diff = round(r$dif, 3), p = round(r$p, 4))
+  }))
+}
+
+## Read and match the INGD/OCHA records
+hdx <- leer_ciclones_hdx(ruta_ciclones_hdx, CYCLONE_HDX)
+hdx_match <- casar_distritos_hdx(hdx, tri)
+cat("\n=== Cyclone impact records (INGD/OCHA): matching to the case data ===\n")
+print(as.data.frame(hdx_match %>% dplyr::count(case, match) %>%
+                      tidyr::pivot_wider(names_from = match, values_from = n, values_fill = 0)))
+no_exact <- hdx_match %>% dplyr::filter(match != "exact") %>%
+  dplyr::distinct(prov_hdx, district_hdx, Provincia, Distrito, match)
+if (nrow(no_exact)) {
+  cat("\nNames not matched exactly (check them):\n")
+  print(as.data.frame(no_exact %>% dplyr::arrange(match, prov_hdx, district_hdx)))
+}
+sin_casar <- hdx_match %>% dplyr::filter(is.na(Distrito), people > 0 | hf > 0)
+if (nrow(sin_casar))
+  warning(nrow(sin_casar), " affected district record(s) of the cyclone file matched no ",
+          "district of the case data (listed above); they are left out of both groups.",
+          call. = FALSE)
+
+keys_hdx <- function(cs, criterio) {
+  h <- hdx_match[hdx_match$case == cs & !is.na(hdx_match$Distrito), ]
+  h <- if (criterio == "people") h[h$people > 0, ] else h[h$hf > 0, ]
+  unique(paste(h$Provincia, h$Distrito, sep = "||"))
+}
+excl_core <- function(ev, provs) {
+  if (!isTRUE(ev$exclude_core)) return(character(0))
+  pk <- tri %>% dplyr::filter(Provincia %in% provs, Distrito %in% CONFLICT_CORE) %>%
+    dplyr::distinct(Provincia, Distrito)
+  paste(pk$Provincia, pk$Distrito, sep = "||")
+}
+correr_hdx <- function(criterio, shift_months = 0, etiqueta = "", casos = NULL, con_core = FALSE) {
+  filas <- if (is.null(casos)) seq_len(nrow(CYCLONE_HDX)) else which(CYCLONE_HDX$case %in% casos)
+  dplyr::bind_rows(lapply(filas, function(i) {
+    ev    <- CYCLONE_HDX[i, ]
+    keys  <- keys_hdx(ev$case, criterio)
+    provs <- unique(sub("\\|\\|.*", "", keys))
+    excl  <- if (con_core) character(0) else excl_core(ev, provs)
+    mover <- function(x) as.character(seq(as.Date(x), by = paste(shift_months, "months"), length.out = 2)[2])
+    ini <- if (shift_months == 0) ev$ini else mover(ev$ini)
+    fin <- if (shift_months == 0) ev$fin else mover(ev$fin)
+    test_evento(paste0(ev$case, etiqueta), setdiff(keys, excl), provs, excl, ini, fin, ev$note)
+  }))
+}
+
+cat("\n=== E5b - cyclones: districts with people affected ===\n")
+set.seed(20261130)
+cyclone_results <- correr_hdx("people")
+
+## Diagnostic (Results, Cyclone Jude): the storms whose
+## provinces include the core conflict districts, run once more WITH those
+## districts, and the core districts' own mean excess in each window.
+casos_core <- CYCLONE_HDX$case[vapply(CYCLONE_HDX$case, function(cs)
+  length(excl_core(list(exclude_core = TRUE), unique(sub("\\|\\|.*", "", keys_hdx(cs, "people"))))) > 0,
+  logical(1))]
+cat("\n=== E5b diagnostic - storms with core conflict districts in their provinces, core districts INCLUDED ===\n")
+set.seed(20261139)
+cyclone_results_core_in <- correr_hdx("people", etiqueta = " (core included)", casos = casos_core, con_core = TRUE)
+cyclone_core_excess <- dplyr::bind_rows(lapply(casos_core, function(cs) {
+  ev <- CYCLONE_HDX[CYCLONE_HDX$case == cs, ]
+  core_k <- excl_core(list(exclude_core = TRUE), unique(sub("\\|\\|.*", "", keys_hdx(cs, "people"))))
+  dplyr::bind_rows(lapply(c("gap", "corrected"), function(v) {
+    d <- district_excess(tri, ev$ini, ev$fin, v, province_filter = unique(sub("\\|\\|.*", "", core_k)))
+    d <- d[paste(d$Provincia, d$Distrito, sep = "||") %in% core_k, ]
+    tibble::tibble(case = cs, variable = v, n_core = nrow(d),
+                   core_in_treated = sum(core_k %in% keys_hdx(cs, "people")),
+                   mean_excess_core = round(mean(d$excess, na.rm = TRUE), 2))
+  }))
+}))
+cat("\nCore conflict districts: mean excess in each storm window (pp)\n")
+print(as.data.frame(cyclone_core_excess))
+
+```
+
+```{r triangulation-campaigns}
+## E5d - HYPOTHESIS: mass malaria campaigns (IRS, SMC, MDA, PMC).
+## A campaign month is a month when staff are pulled into fieldwork, so it is a
+## plausible competing explanation for a facility not reporting. Treated =
+## campaign districts; control = every other district of the same provinces.
+set.seed(20261135)   # own seed
+campaign_results <- dplyr::bind_rows(lapply(names(MALARIA_CAMPAIGNS), function(k) {
+  cfg   <- MALARIA_CAMPAIGNS[[k]]
+  provs <- zone_provinces(cfg$zones)
+  keys  <- resolve_zones(tri, cfg$zones)
+
+  cat(sprintf("\n-- %s -- provinces: %s | districts matched: %d: %s\n",
+              k, paste(provs, collapse = ", "), length(keys),
+              paste(sub(".*\\|\\|", "", keys), collapse = " | ")))
+  if (length(keys) == 0) {
+    cat("   [!] no district name matched -- check the token list\n")
+    return(NULL)
+  }
+  ## Waves with no uncontaminated control group inside their own
+  ## province are reported with their reason and not tested (see SMC below).
+  if (!is.null(cfg$no_control)) {
+    cat(sprintf("   NOT EVALUABLE -- %s\n", cfg$no_control))
+    return(tibble::tibble(wave = k, variable = c("gap", "corrected"),
+                          n_campaign = length(keys), excess_campaign = NA_real_,
+                          n_control = NA_integer_, excess_control = NA_real_,
+                          diff = NA_real_, p = NA_real_))
+  }
+
+  dplyr::bind_rows(lapply(c("gap", "corrected"), function(v) {
+    d <- district_excess(tri, cfg$ini, cfg$fin, v, lag_years = cfg$lag_years,
+                         province_filter = provs)
+    r <- permutation_test(d, paste(d$Provincia, d$Distrito, sep = "||") %in% keys)
+    if (!r$ok) {
+      cat(sprintf("   [%s] NOT EVALUABLE -- %d campaign / %d control districts\n",
+                  v, r$n_g, r$n_ng))
+      return(tibble::tibble(wave = k, variable = v, n_campaign = r$n_g,
+                            excess_campaign = NA_real_, n_control = r$n_ng,
+                            excess_control = NA_real_, diff = NA_real_,
+                            p = NA_real_))
+    }
+    cat(sprintf("   [%s] campaign %+.2f pp | control %+.2f pp | diff %+.2f | p = %.4f\n",
+                v, r$exc_g, r$exc_ng, r$dif, r$p))
+    tibble::tibble(wave = k, variable = v, n_campaign = r$n_g,
+                   excess_campaign = round(r$exc_g, 3), n_control = r$n_ng,
+                   excess_control = round(r$exc_ng, 3),
+                   diff = round(r$dif, 3), p = round(r$p, 4))
+  }))
+}))
+
+cat("\nCampaign waves with too few districts to evaluate are reported as\n")
+cat("NOT EVALUABLE rather than dropped: a single-district wave cannot be tested,\n")
+cat("and saying so is not the same as saying the campaign had no effect.\n")
+
+## POOLED TEST: every wave with a possible control group, in one
+## test stratified by wave (the treated label is shuffled inside each wave), so
+## that waves covering one or two districts, which cannot be tested on their
+## own, still count. Each wave keeps its own window, provinces and reference
+## years. A district can appear in several waves (Massinga, Mandlakazi), so the
+## strata are not fully independent.
+set.seed(20261136)
+campaign_pooled <- dplyr::bind_rows(lapply(c("gap", "corrected"), function(v) {
+  d <- dplyr::bind_rows(lapply(names(MALARIA_CAMPAIGNS), function(k) {
+    cfg <- MALARIA_CAMPAIGNS[[k]]
+    keys <- resolve_zones(tri, cfg$zones)
+    if (!is.null(cfg$no_control) || !length(keys)) return(NULL)
+    district_excess(tri, cfg$ini, cfg$fin, v, lag_years = cfg$lag_years,
+                    province_filter = zone_provinces(cfg$zones)) %>%
+      dplyr::mutate(treated = paste(Provincia, Distrito, sep = "||") %in% keys,
+                    wave = k, Provincia = k)
+  }))
+  r <- permutation_test(d, d$treated, within_province = TRUE)
+  n_waves <- length(unique(d$wave[d$treated]))
+  if (!r$ok) { cat(sprintf("  pooled [%s] NOT EVALUABLE\n", v)); return(NULL) }
+  cat(sprintf("  pooled [%s] %d waves | campaign %+.2f pp (n=%d) | control %+.2f pp (n=%d) | diff %+.2f | p = %.4f\n",
+              v, n_waves, r$exc_g, r$n_g, r$exc_ng, r$n_ng, r$dif, r$p))
+  tibble::tibble(variable = v, waves = n_waves, n_campaign = r$n_g, excess_campaign = round(r$exc_g, 3),
+                 n_control = r$n_ng, excess_control = round(r$exc_ng, 3),
+                 diff = round(r$dif, 3), p = round(r$p, 4))
+}))
+```
+
+```{r triangulation-national-peaks}
+## E5e - National peaks (Results, Disruptions associated with reporting gaps): months in which the
+## share of facility-months in structural gaps outside Cabo Delgado exceeds the
+## median of the series plus three median absolute deviations. Cabo Delgado is
+## excluded so that the conflict plateau does not set the threshold.
+national <- tri %>%
+  dplyr::filter(in_life, Provincia != "cabo delgado") %>%
+  dplyr::group_by(Fecha) %>%
+  dplyr::summarise(pct = 100 * sum(gap) / dplyr::n(), .groups = "drop")
+
+disp <- mad(national$pct)
+if (disp > 0) {
+  threshold      <- median(national$pct) + 3 * disp
+  threshold_note <- "median + 3*MAD"
+} else {
+  # Degenerate case: the series has zero robust dispersion (most months
+  # exactly at the median), which would make every non-zero month a "peak".
+  # Fall back to the 99th percentile and say so rather than reporting noise.
+  threshold      <- as.numeric(quantile(national$pct, 0.99))
+  threshold_note <- "99th percentile (MAD was zero)"
+}
+peaks <- national %>% dplyr::filter(pct > threshold) %>%
+  dplyr::mutate(month = format(Fecha, "%Y-%m"), pct = round(pct, 2))
+
+cat(sprintf("\n=== E5e - national peaks of structural gaps: threshold (%s) = %.2f%% ===\n",
+            threshold_note, threshold))
+if (nrow(peaks) == 0) {
+  cat("No month exceeds the threshold: no synchronised national step.\n")
+} else {
+  cat(sprintf("%d month(s) above the threshold:\n", nrow(peaks)))
+  print(as.data.frame(peaks %>% dplyr::select(month, pct)))
+}
+platform_result <- list(n_peaks = nrow(peaks), threshold = round(threshold, 2),
+                        threshold_note = threshold_note, peaks = peaks)
+```
+
+```{r triangulation-peaks-where}
+## E5e (continued) - WHERE the months above the threshold came from.
+## Description, not a test: the months were chosen because they are high, so
+## no p value can be attached to them. For each such month, the facility-months
+## in structural gaps of every district (Cabo Delgado excluded, as above) are
+## compared with the median of the same calendar month in the other years; the
+## excess is split by province and district. Context column: the cyclones whose
+## window covers that month and that affected the district (people affected,
+## INGD/OCHA, as in the cyclone test).
+if (nrow(peaks) > 0) {
+  base_dist <- tri %>%
+    dplyr::filter(in_life, Provincia != "cabo delgado") %>%
+    dplyr::mutate(mes = as.integer(format(Fecha, "%m")),
+                  ano = as.integer(format(Fecha, "%Y"))) %>%
+    dplyr::group_by(Provincia, Distrito, Fecha, mes, ano) %>%
+    dplyr::summarise(gap_months = sum(gap), months_in_life = dplyr::n(), .groups = "drop")
+
+  ciclon_en <- function(f) {
+    cs <- CYCLONE_HDX$case[as.Date(CYCLONE_HDX$ini) <= f & as.Date(CYCLONE_HDX$fin) >= f]
+    if (!length(cs)) return(tibble::tibble(Provincia = character(0), Distrito = character(0), cyclones = character(0)))
+    hdx_match %>%
+      dplyr::filter(case %in% cs, !is.na(Distrito), people > 0) %>%
+      dplyr::distinct(Provincia, Distrito, case) %>%
+      dplyr::group_by(Provincia, Distrito) %>%
+      dplyr::summarise(cyclones = paste(sub("_.*$", "", case), collapse = ", "), .groups = "drop")
+  }
+
+  peaks_where <- dplyr::bind_rows(lapply(seq_len(nrow(peaks)), function(i) {
+    f <- peaks$Fecha[i]; m <- as.integer(format(f, "%m")); y <- as.integer(format(f, "%Y"))
+    ref <- base_dist %>% dplyr::filter(mes == m, ano != y) %>%
+      dplyr::group_by(Provincia, Distrito) %>%
+      dplyr::summarise(gap_months_usual = stats::median(gap_months), .groups = "drop")
+    base_dist %>% dplyr::filter(Fecha == f) %>%
+      dplyr::left_join(ref, by = c("Provincia", "Distrito")) %>%
+      dplyr::mutate(gap_months_usual = dplyr::coalesce(gap_months_usual, 0),
+                    excess = gap_months - gap_months_usual) %>%
+      dplyr::left_join(ciclon_en(f), by = c("Provincia", "Distrito")) %>%
+      dplyr::mutate(month = format(f, "%Y-%m"),
+                    pct_of_national_excess = round(100 * pmax(excess, 0) / sum(pmax(excess, 0)), 1))
+  })) %>%
+    dplyr::select(month, Provincia, Distrito, months_in_life, gap_months, gap_months_usual,
+                  excess, pct_of_national_excess, cyclones) %>%
+    dplyr::arrange(month, dplyr::desc(excess))
+
+  peaks_where_prov <- peaks_where %>%
+    dplyr::group_by(month, Provincia) %>%
+    # The district columns are summed first: once `excess` is summarised it is
+    # a single number and can no longer be split by district.
+    dplyr::summarise(districts_with_excess = sum(excess > 0),
+                     excess_in_cyclone_districts = sum(excess[!is.na(cyclones)]),
+                     gap_months = sum(gap_months), gap_months_usual = sum(gap_months_usual),
+                     pct_of_national_excess = sum(pct_of_national_excess),
+                     excess = sum(excess), .groups = "drop") %>%
+    dplyr::relocate(excess, pct_of_national_excess, .after = gap_months_usual) %>%
+    dplyr::arrange(month, dplyr::desc(excess))
+
+  cat("\n=== E5e - where the months above the threshold came from (description) ===\n")
+  print(as.data.frame(peaks_where_prov))
+  cat("\nTop districts per month:\n")
+  print(as.data.frame(peaks_where %>% dplyr::group_by(month) %>%
+                        dplyr::slice_max(excess, n = 8, with_ties = FALSE) %>% dplyr::ungroup()))
+  write_xlsx(list(by_province = peaks_where_prov, by_district = peaks_where),
+             file.path(DIRS$imp_tables, "Table_Triangulation_NationalPeaks_Where.xlsx"))
+  cat("OK Table_Triangulation_NationalPeaks_Where.xlsx\n")
+}
+```
+
+```{r triangulation-seasonality}
+## E5f - CONTEXT: generic seasonality. Reported as a caveat, not as a verdict.
+## Four mechanisms share the same calendar window and cannot be separated by
+## timing alone: the rainy season, the cyclone season, the malaria transmission
+## peak, and the IRS campaign window that runs from October into December, just
+## ahead of them. A chi-square test would also be invalid here: gap onsets are not
+## independent (many facilities in one district fail the same month from the
+## same underlying event), which inflates significance.
+onsets <- tri %>%
+  dplyr::filter(Provincia != "cabo delgado") %>%
+  dplyr::arrange(Provincia, Distrito, US, age, Fecha) %>%
+  dplyr::group_by(Provincia, Distrito, US, age) %>%
+  dplyr::mutate(.prev = dplyr::lag(gap), .first = dplyr::row_number() == 1) %>%
+  dplyr::ungroup() %>%
+  dplyr::filter(gap, !.first, .prev == FALSE) %>%
+  dplyr::mutate(month_num = as.integer(format(Fecha, "%m")))
+
+season <- c(12, 1, 2, 3, 4)
+n_season <- sum(onsets$month_num %in% season)
+cat(sprintf("\n=== E5f - seasonality (context only) ===\n"))
+cat(sprintf("Gap onsets in Dec-Apr, excluding Cabo Delgado: %d of %d (%.1f%%, expected %.1f%%)\n",
+            n_season, nrow(onsets), 100 * n_season / nrow(onsets),
+            100 * length(season) / 12))
+# Saved so the number quoted in Supplementary Note 2 is in a file; 04 copies it to 04_paper/tables/.
+write_xlsx(list(
+  summary  = tibble::tibble(
+    `Structural-gap onsets outside Cabo Delgado (n)` = nrow(onsets),
+    `Onsets in December-April (n)`                   = n_season,
+    `Onsets in December-April (%)`                   = round(100 * n_season / nrow(onsets), 1),
+    `Expected if evenly spread (%)`                  = round(100 * length(season) / 12, 1)),
+  by_month = dplyr::count(onsets, month = month_num, name = "onsets")),
+  file.path(DIRS$imp_tables, "Table_Triangulation_Seasonality_Onsets.xlsx"))
+cat("OK Table_Triangulation_Seasonality_Onsets.xlsx\n")
+```
+
+```{r triangulation-covid}
+## E5g - HYPOTHESIS: the COVID-19 disruption of 2020.
+## Structurally different from every hypothesis above: COVID-19 was not
+## confined to a handful of districts, so there is no geographic control
+## group at the same point in time. This is a placebo-IN-TIME test instead
+## of a placebo-in-space one: the same district-level excess metric (this
+## window against the same calendar months 1-2 years earlier) is computed
+## for the real window and for many OTHER, non-overlapping start dates
+## across the panel, and the real 2020 value is placed against that null
+## distribution.
+##
+## The placebo window slides MONTH BY MONTH across the panel rather than
+## year by year, because a permutation p-value cannot go below 1/(N+1): with
+## whole-year shifts only (6 placebo years) the smallest attainable p-value
+## would be 1/7 = 0.14, no matter how large the real effect. Sliding monthly
+## gives several dozen draws. This is the standard in-time-placebo design (as
+## in synthetic-control studies): adjacent monthly windows share most of their
+## underlying months, so the draws are not independent of each other, which is
+## a real limitation, but it is the same limitation every in-time placebo test
+## has, and it still lets a genuinely unusual period stand out from a typical
+## one. Placebo windows that overlap the real window (with a buffer, so a
+## placebo window cannot partially capture the true COVID effect) are
+## excluded; windows that happen to contain another known shock (Freddy in
+## 2023, the political crisis from late 2024) are deliberately left in, which
+## makes the test conservative -- COVID only "wins" if its excess exceeds even
+## months that include a known disruption.
+##
+## Window: March-August 2020, not a sharp March cut -- the disruption took
+## several months to build and to stabilise. The seven core conflict
+## districts are excluded throughout: their own window (Mar-Aug 2020,
+## CONFLICT_WINDOW) is the same as
+## this one, so their effect would be indistinguishable from the conflict's own
+## effect (the positive control above).
+COVID_WINDOW <- c("2020-03-01", "2020-08-01")   # first and last month included
+
+placebo_year_test <- function(tri, window_ini, window_fin, var,
+                              lag_years = c(1, 2), exclude_core = TRUE,
+                              buffer_months = 6) {
+  d <- tri
+  if (exclude_core) d <- d %>% dplyr::filter(!Distrito %in% CONFLICT_CORE)
+
+  window_ini  <- as.Date(window_ini)
+  window_fin  <- as.Date(window_fin)
+  ## Months from the first to the last month of the window: placebo windows
+  ## run from `start` to `start + n_win_m` months, both included, so they have
+  ## the same length as the real window.
+  n_win_m     <- length(seq(window_ini, window_fin, by = "month")) - 1
+  max_lag_m   <- max(lag_years) * 12
+
+  run_window <- function(ini, fin) {
+    e <- district_excess(d, ini, fin, var, lag_years = lag_years)
+    if (nrow(e) == 0) return(NA_real_)
+    mean(e$excess, na.rm = TRUE)
+  }
+
+  real_stat <- run_window(window_ini, window_fin)
+
+  panel_min <- min(d$Fecha, na.rm = TRUE)
+  panel_max <- max(d$Fecha, na.rm = TRUE)
+
+  ## Every month-start that leaves room for the lag-year reference before it
+  ## and the full window length after it, within the observed panel.
+  first_start <- seq(panel_min, by = paste(max_lag_m, "months"), length.out = 2)[2]
+  last_start  <- seq(panel_max, by = paste(-n_win_m, "months"),  length.out = 2)[2]
+  if (is.na(first_start) || is.na(last_start) || first_start > last_start)
+    return(list(ok = FALSE, real = real_stat, n_placebo = 0, placebo = numeric(0), p = NA_real_))
+  starts <- seq(first_start, last_start, by = "month")
+
+  ## Drop any placebo window that overlaps the real window (padded by
+  ## `buffer_months` on each side), so a placebo draw can never partially
+  ## capture the true COVID effect.
+  buf_ini <- seq(window_ini, by = paste(-buffer_months, "months"), length.out = 2)[2]
+  buf_fin <- seq(window_fin, by = paste( buffer_months, "months"), length.out = 2)[2]
+  ends    <- as.Date(vapply(starts, function(s)
+    as.character(seq(s, by = paste(n_win_m, "months"), length.out = 2)[2]),
+    character(1)))
+  keep    <- !(starts < buf_fin & ends > buf_ini)
+  starts  <- starts[keep]
+  ends    <- ends[keep]
+
+  placebo_stats <- if (length(starts) == 0) numeric(0) else
+    vapply(seq_along(starts), function(i) run_window(starts[i], ends[i]), numeric(1))
+  ## Keep the start month of each placebo window, so the two outcomes can be
+  ## lined up window by window for the multiple-testing correction below.
+  ok_i          <- is.finite(placebo_stats)
+  placebo_stats <- placebo_stats[ok_i]
+  starts        <- starts[ok_i]
+
+  p <- if (length(placebo_stats) >= 1)
+    (1 + sum(abs(placebo_stats) >= abs(real_stat))) / (1 + length(placebo_stats))
+  else NA_real_
+
+  list(ok = is.finite(real_stat) && length(placebo_stats) >= 10,
+       real = real_stat, n_placebo = length(placebo_stats),
+       placebo = placebo_stats, placebo_starts = starts, p = p)
+}
+
+covid_runs <- list()
+covid_results <- dplyr::bind_rows(lapply(c("gap", "corrected"), function(v) {
+  r <- placebo_year_test(tri, COVID_WINDOW[1], COVID_WINDOW[2], v)
+  covid_runs[[v]] <<- r
+  cat(sprintf("\n=== E5g - COVID-19 (2020), core conflict districts excluded: %s ===\n", v))
+  if (r$ok) {
+    cat(sprintf("  2020 excess %+.2f pp | %d placebo window(s): %s | p = %.4f\n",
+                r$real, r$n_placebo,
+                paste(sprintf("%+.2f", r$placebo), collapse = ", "), r$p))
+  } else {
+    cat("  NOT EVALUABLE -- too few placebo windows with usable data.\n")
+  }
+  tibble::tibble(variable = v,
+                 excess_2020 = if (is.finite(r$real)) round(r$real, 3) else NA_real_,
+                 n_placebo = r$n_placebo,
+                 p = if (r$ok) round(r$p, 4) else NA_real_)
+}))
+
+## Multiple-testing correction for the two COVID outcomes (structural gaps and
+## short-gap corrections): permutation minimum-p method (Westfall & Young
+## 1993). It uses the same placebo windows as the test itself, so it accounts
+## for the correlation between the two outcomes (Bonferroni and Holm assume the
+## worst case). For each window -- the real one and every placebo -- a p-value
+## is computed for each outcome against all windows, and the smaller of the two
+## is kept. The adjusted p of each outcome is the share of windows whose smaller
+## p is at least as extreme as the p of that outcome in the real window, so the
+## two outcomes get their own adjusted p (single-step min-p). The geographic disruptions are not
+## corrected: none is significant before correction, and a correction can only
+## raise a p-value.
+covid_p_adj <- c(gap = NA_real_, corrected = NA_real_)
+if (length(covid_runs) == 2 && all(vapply(covid_runs, function(r) isTRUE(r$ok), logical(1)))) {
+  comunes <- Reduce(intersect, lapply(covid_runs, function(r) as.character(r$placebo_starts)))
+  stats <- sapply(covid_runs, function(r)
+    abs(c(r$real, r$placebo[match(comunes, as.character(r$placebo_starts))])))
+  n_w    <- nrow(stats)                     # real window (row 1) + placebo windows
+  p_each <- apply(stats, 2, function(s) vapply(s, function(v) sum(s >= v) / n_w, numeric(1)))
+  min_p  <- apply(p_each, 1, min)
+  covid_p_adj <- setNames(vapply(seq_len(ncol(p_each)), function(j) sum(min_p <= p_each[1, j]) / n_w,
+                                 numeric(1)), colnames(p_each))
+  cat(sprintf("\n  COVID-19, p adjusted for the two outcomes (permutation min-p, %d windows): gap %.4f, corrected %.4f\n",
+              n_w, covid_p_adj[["gap"]], covid_p_adj[["corrected"]]))
+}
+covid_results$p_adj <- round(unname(covid_p_adj[covid_results$variable]), 4)
+
+if (nrow(covid_results))
+  write_xlsx(covid_results,
+             file.path(DIRS$imp_tables, "Table_Triangulation_Covid_Detail.xlsx"))
+```
+
+```{r triangulation-strikes}
+## E5i - HYPOTHESIS: health worker strikes (2023, 2024).
+## National, like COVID-19, so no geographic control group: placebo in time with
+## the same function (placebo_year_test), core conflict districts excluded, and
+## the two outcomes adjusted by the permutation minimum-p method.
+test_nacional <- function(nombre, ini, fin) {
+  runs <- list(gap = placebo_year_test(tri, ini, fin, "gap"),
+               corrected = placebo_year_test(tri, ini, fin, "corrected"))
+  res <- dplyr::bind_rows(lapply(names(runs), function(v) {
+    r <- runs[[v]]
+    if (r$ok) cat(sprintf("  %s [%s] excess %+.2f pp | %d placebo windows | p = %.4f\n",
+                          nombre, v, r$real, r$n_placebo, r$p))
+    else cat(sprintf("  %s [%s] NOT EVALUABLE\n", nombre, v))
+    tibble::tibble(event = nombre, variable = v,
+                   excess = if (is.finite(r$real)) round(r$real, 3) else NA_real_,
+                   n_placebo = r$n_placebo, p = if (r$ok) round(r$p, 4) else NA_real_)
+  }))
+  p_adj <- setNames(rep(NA_real_, length(runs)), names(runs))
+  if (all(vapply(runs, function(r) isTRUE(r$ok), logical(1)))) {
+    comunes <- Reduce(intersect, lapply(runs, function(r) as.character(r$placebo_starts)))
+    st <- sapply(runs, function(r) abs(c(r$real, r$placebo[match(comunes, as.character(r$placebo_starts))])))
+    n_w <- nrow(st)
+    p_each <- apply(st, 2, function(x) vapply(x, function(v) sum(x >= v) / n_w, numeric(1)))
+    min_p <- apply(p_each, 1, min)
+    p_adj <- setNames(vapply(seq_len(ncol(p_each)), function(j) sum(min_p <= p_each[1, j]) / n_w,
+                             numeric(1)), colnames(p_each))
+  }
+  res$p_adj <- round(unname(p_adj[res$variable]), 4)
+  cat(sprintf("  %s, p adjusted for the two outcomes: gap %.4f, corrected %.4f\n",
+              nombre, p_adj[["gap"]], p_adj[["corrected"]]))
+  res
+}
+cat("\n=== E5i - health worker strikes, core conflict districts excluded ===\n")
+strike_results <- dplyr::bind_rows(lapply(names(STRIKE_WINDOWS), function(k)
+  test_nacional(k, STRIKE_WINDOWS[[k]][1], STRIKE_WINDOWS[[k]][2])))
+write_xlsx(strike_results, file.path(DIRS$imp_tables, "Table_Triangulation_Strikes_Detail.xlsx"))
+
+## E5c - HYPOTHESIS: the 2024-25 post-electoral unrest, felt across the whole
+## country: against the other windows of the same length, all districts (core
+## conflict districts excluded), as for the strikes.
+cat("\n=== E5c - post-electoral unrest against other windows ===\n")
+crisis_national <- test_nacional("Post-electoral unrest",
+                                 CRISIS_WINDOW[1], CRISIS_WINDOW[2])
+salida_crisis <- list(main_window = crisis_national)
+# Sensitivity: the whole period of protests (October 2024 - March 2025)
+if (RUN_CRISIS_FULL_PERIOD) {
+  cat("\n--- sensitivity: whole period of protests, October 2024 - March 2025 ---\n")
+  crisis_national_full <- test_nacional("Post-electoral unrest, October 2024 - March 2025",
+                                        CRISIS_WINDOW_FULL[1], CRISIS_WINDOW_FULL[2])
+  print(as.data.frame(crisis_national_full))
+  salida_crisis$whole_period <- crisis_national_full
+}
+write_xlsx(salida_crisis,
+           file.path(DIRS$imp_tables, "Table_Triangulation_PostElectoral_National_Detail.xlsx"))
+```
+
+```{r triangulation-negative-control}
+## E5h - NEGATIVE CONTROL. The positive control shows that the
+## test detects a real disruption; this shows that it does not find one where
+## there was none. Every tested comparison of the cyclones and the campaigns is
+## run again with its window moved
+## twelve months earlier, before the event, with the same districts and the same
+## reference structure. With no event, about 5% of these placebo comparisons
+## should reach p < 0.05 by chance; the binomial p says whether more did. A
+## placebo window that overlaps the window of another cyclone is flagged,
+## because there the "no event" assumption fails. The conflict is not included:
+## the insurgency began in October 2017, so the year before 2020 is not free of it.
+mover_m <- function(x, m) as.character(seq(as.Date(x), by = paste(m, "months"), length.out = 2)[2])
+ven <- CYCLONE_HDX %>% dplyr::transmute(event = case, ini = as.Date(ini), fin = as.Date(fin))
+solapa <- function(ev, ini, fin) {
+  o <- ven[ven$event != ev & ven$ini <= as.Date(fin) & ven$fin >= as.Date(ini), ]
+  paste(o$event, collapse = ", ")
+}
+cat("\n=== E5h - negative control: cyclone and campaign tests one year earlier ===\n")
+set.seed(20261137)
+casos_ok <- unique(cyclone_results$case[!is.na(cyclone_results$p)])
+nc_cyc <- dplyr::bind_rows(lapply(casos_ok, function(cs) {
+  ev <- CYCLONE_HDX[CYCLONE_HDX$case == cs, ]
+  keys <- keys_hdx(cs, "people"); provs <- unique(sub("\\|\\|.*", "", keys))
+  excl <- excl_core(ev, provs)
+  ini0 <- mover_m(ev$ini, -12); fin0 <- mover_m(ev$fin, -12)
+  r <- test_evento(paste(cs, "placebo"), setdiff(keys, excl), provs, excl, ini0, fin0)
+  if (is.null(r)) return(NULL)
+  r %>% dplyr::mutate(family = "cyclone", event = cs, overlaps = solapa(cs, ini0, fin0))
+}))
+olas_ok <- unique(campaign_results$wave[!is.na(campaign_results$p)])
+nc_camp <- dplyr::bind_rows(lapply(olas_ok, function(k) {
+  cfg <- MALARIA_CAMPAIGNS[[k]]
+  ini0 <- mover_m(cfg$ini, -12); fin0 <- mover_m(cfg$fin, -12)
+  r <- test_evento(paste(k, "placebo"), resolve_zones(tri, cfg$zones), zone_provinces(cfg$zones),
+                   character(0), ini0, fin0, lag_years = cfg$lag_years)
+  if (is.null(r)) return(NULL)
+  r %>% dplyr::mutate(family = "campaign", event = k, overlaps = solapa("", ini0, fin0))
+}))
+negative_control <- dplyr::bind_rows(nc_cyc, nc_camp) %>% dplyr::filter(!is.na(p))
+nc_n   <- nrow(negative_control)
+nc_sig <- sum(negative_control$p < 0.05)
+nc_clean <- negative_control %>% dplyr::filter(!nzchar(overlaps))
+nc_binom <- if (nc_n) stats::binom.test(nc_sig, nc_n, 0.05, alternative = "greater")$p.value else NA_real_
+negative_summary <- tibble::tibble(
+  comparisons = nc_n, significant = nc_sig, share = round(100 * nc_sig / max(nc_n, 1), 1),
+  expected_by_chance = round(0.05 * nc_n, 1), binomial_p = round(nc_binom, 4),
+  comparisons_no_overlap = nrow(nc_clean), significant_no_overlap = sum(nc_clean$p < 0.05),
+  significant_list = paste(sprintf("%s [%s] diff %+.2f p=%.3f%s", negative_control$event[negative_control$p < 0.05],
+                                   negative_control$variable[negative_control$p < 0.05],
+                                   negative_control$diff[negative_control$p < 0.05],
+                                   negative_control$p[negative_control$p < 0.05],
+                                   ifelse(nzchar(negative_control$overlaps[negative_control$p < 0.05]),
+                                          paste0(" (overlaps ", negative_control$overlaps[negative_control$p < 0.05], ")"), "")),
+                           collapse = "; "))
+cat("\n--- Negative control summary ---\n")
+print(as.data.frame(negative_summary))
+write_xlsx(list(summary = negative_summary, comparisons = negative_control),
+           file.path(DIRS$imp_tables, "Table_Triangulation_NegativeControl.xlsx"))
+```
+
+### E6 · Supplementary Table 4
+
+```{r triangulation-master}
+## One row per disruption tested against a null with a p-value. What is
+## compared is said in words, "Result" says whether reporting gaps changed, and
+## the note (sheet `note`) explains outcomes, ranges and p-values.
+fmt_p <- function(p) {
+  if (is.na(p)) return("--")
+  if (p < 0.001) return("<0.001")
+  if (p < 0.05)  return(sprintf("%.3f", p))
+  sprintf("%.2f", p)
+}
+fmt_range <- function(x) {
+  x <- x[!is.na(x)]
+  if (!length(x)) return("--")
+  if (length(unique(round(x, 2))) == 1) return(sprintf("%+.2f", x[1]))
+  sprintf("%+.2f to %+.2f", min(x), max(x))
+}
+## English month names whatever the locale of the session (format(x, "%b")
+## would give "feb." on a Spanish-language R).
+mes_en <- function(d) month.abb[as.integer(format(d, "%m"))]
+fmt_window <- function(ini, fin) {
+  ini <- as.Date(ini); fin <- as.Date(fin)
+  if (format(ini, "%Y") == format(fin, "%Y"))
+    paste0(mes_en(ini), "\u2013", mes_en(fin), " ", format(fin, "%Y"))
+  else paste0(mes_en(ini), " ", format(ini, "%Y"), "\u2013", mes_en(fin), " ", format(fin, "%Y"))
+}
+## Result: "Increase" or "Decrease" when a test is significant (two-sided
+## permutation tests); otherwise "No change".
+result_from <- function(p, diff, variable = NULL) {
+  keep <- !is.na(p) & !is.na(diff)
+  if (!any(keep)) return("Not evaluable (fewer than 3 districts)")
+  p <- p[keep]; diff <- diff[keep]
+  if (!is.null(variable)) variable <- variable[keep]
+  if (any(p < 0.05 & diff > 0)) return("Increase")
+  if (any(p < 0.05 & diff < 0)) {
+    what <- if (!is.null(variable))
+      unique(ifelse(variable[p < 0.05 & diff < 0] == "corrected",
+                    "short-gap corrections", "structural gaps"))
+    else "reporting gaps"
+    return(paste0("Decrease (fewer ", paste(what, collapse = " and "),
+                  " than expected)"))
+  }
+  "No change"
+}
+
+casos_cyc_ok <- unique(cyclone_results$case[!is.na(cyclone_results$p)])
+cyc_names <- unique(sub("_.*", "", casos_cyc_ok))
+n_cyc_cases <- length(casos_cyc_ok)
+n_placebo_covid <- if (nrow(covid_results)) max(covid_results$n_placebo, na.rm = TRUE) else NA
+n_placebo_strike <- if (nrow(strike_results)) paste(unique(strike_results$n_placebo), collapse = "–") else "--"
+n_placebo_crisis <- if (nrow(crisis_national)) max(crisis_national$n_placebo, na.rm = TRUE) else NA
+
+## One row per disruption, one definition per test. Campaigns: the pooled test
+## (wave-by-wave results in Table_Triangulation_Campaigns_Detail.xlsx).
+camp_pool_waves <- if (nrow(campaign_pooled)) max(campaign_pooled$waves) else 0L
+## One pair of columns (difference, p) per outcome, so that each number can be
+## read against its outcome. Several events in one row (storms, strikes): range
+## of differences and smallest p of that outcome.
+por_out <- function(d, dcol, pcol, v) {
+  if (is.null(d) || !nrow(d)) return(c("--", "--"))
+  x <- d[d$variable == v, , drop = FALSE]
+  if (!nrow(x) || all(is.na(x[[dcol]]))) return(c("--", "--"))
+  c(fmt_range(x[[dcol]]), fmt_p(suppressWarnings(min(x[[pcol]], na.rm = TRUE))))
+}
+covid_out <- function(v) {
+  x <- covid_results[covid_results$variable == v, , drop = FALSE]
+  if (!nrow(x)) return(c("--", "--"))
+  c(fmt_range(x$excess_2020), fmt_p(x$p_adj))                # adjusted (min-p, E5g)
+}
+celdas <- lapply(c("gap", "corrected"), function(v) rbind(
+  if (v == "gap" && r_conflict$ok) c(sprintf("%+.2f", r_conflict$dif), fmt_p(r_conflict$p))
+  else c("--", "--"),                                         # conflict: structural gaps only
+  por_out(cyclone_results, "diff",   "p",     v),
+  por_out(crisis_national, "excess", "p_adj", v),             # adjusted (min-p)
+  por_out(campaign_pooled, "diff",   "p",     v),
+  covid_out(v),
+  por_out(strike_results,  "excess", "p_adj", v)))            # adjusted (min-p, E5i)
+tablaS4_paper <- tibble::tibble(
+  Disruption = c(
+    "Armed conflict, Cabo Delgado (positive control)",
+    sprintf("Tropical cyclones (%s)", paste(cyc_names, collapse = ", ")),
+    "Post-electoral unrest, 2024–25",
+    "Mass malaria campaigns (IRS, SMC, MDA, PMC)",
+    "COVID-19 onset, 2020",
+    "Health worker strikes, 2023 and 2024"),
+  `Districts compared` = c(
+    if (r_conflict$ok) sprintf("%d core conflict districts vs the other %d districts",
+                               r_conflict$n_g, r_conflict$n_ng) else "--",
+    sprintf("Districts with people affected vs the other districts of the same provinces (%d storms)",
+            n_cyc_cases),
+    "All districts",
+    sprintf("Districts of each campaign vs the other districts of their provinces (%d of %d campaigns, pooled)",
+            camp_pool_waves, length(MALARIA_CAMPAIGNS)),
+    "All districts",
+    "All districts"),
+  Period = c(
+    sprintf("%s, vs the same months 1–3 years earlier", fmt_window(CONFLICT_WINDOW[1], CONFLICT_WINDOW[2])),
+    "Month of landfall and the following month, vs the same months 1–2 years earlier",
+    sprintf("%s, vs %s other four-month windows", fmt_window(CRISIS_WINDOW[1], CRISIS_WINDOW[2]),
+            ifelse(is.na(n_placebo_crisis), "--", n_placebo_crisis)),
+    "Campaign months, vs the same months 1–2 years earlier",
+    sprintf("%s, vs %s other six-month windows", fmt_window(COVID_WINDOW[1], COVID_WINDOW[2]),
+            ifelse(is.na(n_placebo_covid), "--", n_placebo_covid)),
+    sprintf("%s and %s, each vs %s other two-month windows",
+            fmt_window(STRIKE_WINDOWS$Strike_2023[1], STRIKE_WINDOWS$Strike_2023[2]),
+            fmt_window(STRIKE_WINDOWS$Strike_2024[1], STRIKE_WINDOWS$Strike_2024[2]), n_placebo_strike)),
+  `Structural gaps: difference (pp)`         = celdas[[1]][, 1],
+  `Structural gaps: p`                       = celdas[[1]][, 2],
+  `Short-gap interpolation: difference (pp)` = celdas[[2]][, 1],
+  `Short-gap interpolation: p`               = celdas[[2]][, 2],
+  Result = c(
+    if (r_conflict$ok) result_from(r_conflict$p, r_conflict$dif) else "Not evaluable",
+    result_from(cyclone_results$p, cyclone_results$diff, cyclone_results$variable),
+    result_from(crisis_national$p_adj, crisis_national$excess, crisis_national$variable),
+    result_from(campaign_pooled$p, campaign_pooled$diff, campaign_pooled$variable),
+    result_from(covid_results$p_adj, covid_results$excess_2020, covid_results$variable),
+    result_from(strike_results$p_adj, strike_results$excess, strike_results$variable))
+)
+for (cc in c("Structural gaps: p", "Short-gap interpolation: p"))
+  tablaS4_paper[[cc]][tablaS4_paper[[cc]] == "Inf"] <- "--"
+
+## Same wording as the note of the table in the Supplementary Information.
+nota_S4 <- paste0(
+  "Positive differences indicate more reporting gaps in affected districts. Where a row covers ",
+  "several events (cyclones, strikes), the range of differences and the smallest p are shown; ",
+  "p values are unadjusted except for events affecting the whole country, which are adjusted ",
+  "for the two outcomes. Core conflict districts: Macomia, Meluco, Mocimboa da Praia, Muidumbe, ",
+  "Nangade, Palma and Quissanga. With every cyclone and campaign window moved one year earlier ",
+  "(negative control), ", nc_sig, " of ", nc_n, " comparisons reached p < 0.05, against ",
+  sprintf("%.1f", 0.05 * nc_n), " expected by chance. Methods in Supplementary Note 2. ",
+  "IRS: indoor residual spraying; SMC: seasonal malaria chemoprevention; MDA: mass drug ",
+  "administration; PMC: perennial malaria chemoprevention; pp: percentage points.")
+
+cat("\n--- Supplementary Table 4 ---\n")
+print(as.data.frame(tablaS4_paper))
+cat("\nNote:\n", nota_S4, "\n")
+## Source of every cyclone district list, so that each test is traceable to
+## its source: every district record of the INGD/OCHA file with the district
+## of the case data it was matched to, how, and whether it is treated.
+cyclone_sources <- hdx_match %>%
+  dplyr::left_join(CYCLONE_HDX %>% dplyr::select(case, ini, fin, note), by = "case") %>%
+  dplyr::transmute(Case = case, Sheet = sheet, Window = paste(ini, "to", fin),
+                   Province_source = prov_hdx, District_source = district_hdx,
+                   People_affected = people, Health_facilities_affected = hf,
+                   Provincia, Distrito, Match = match,
+                   Treated = people > 0 & !is.na(Distrito), Note = note)
+campaign_sources <- tibble::tibble(
+  Wave = names(MALARIA_CAMPAIGNS),
+  Reason_not_tested = vapply(MALARIA_CAMPAIGNS, function(cfg)
+    if (!is.null(cfg$no_control)) cfg$no_control else "", character(1)))
+
+write_xlsx(list(Supplementary_Table_4 = tablaS4_paper, note = tibble::tibble(note = nota_S4),
+                cyclone_sources = cyclone_sources,
+                cyclone_core_included = cyclone_results_core_in, cyclone_core_excess = cyclone_core_excess,
+                campaign_notes = campaign_sources, campaign_pooled = campaign_pooled,
+                strikes = strike_results, negative_control = negative_summary),
+           file.path(DIRS$imp_tables, "Table_Paper_Triangulation.xlsx"))
+cat("OK Table_Paper_Triangulation.xlsx\n")
+if (nrow(cyclone_results))
+  write_xlsx(cyclone_results,
+             file.path(DIRS$imp_tables, "Table_Triangulation_Cyclones_Detail.xlsx"))
+if (nrow(campaign_results))
+  write_xlsx(campaign_results,
+             file.path(DIRS$imp_tables, "Table_Triangulation_Campaigns_Detail.xlsx"))
+if (platform_result$n_peaks > 0)
+  write_xlsx(platform_result$peaks,
+             file.path(DIRS$imp_tables, "Table_Triangulation_Platform_Peaks.xlsx"))
+cat("OK Table_Triangulation_*_Detail.xlsx\n")
+```
+
+---
+
+## F — Session info
+
+```{r session-info}
+cat("\n--- 03b complete ---\n")
+cat("Imputation tables: ", DIRS$imp_tables, "\n")
+cat("QC tables:         ", DIRS$qc_tables,  "\n")
+sessionInfo()
+```

@@ -1,0 +1,300 @@
+---
+title: "Malaria Incidence Pipeline — Step 00b: Voronoi Population Estimation"
+subtitle: "00b_voronoi_populations.Rmd"
+author: "Beatriz Arregui-Gallego"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include=FALSE, purl=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = TRUE,
+                      fig.width = 12, fig.height = 7, dpi = 150)
+```
+
+## Overview
+
+Estimates facility-level catchment populations using Voronoi tessellation of
+GPS coordinates, weighted by WorldPop gridded population rasters.
+
+### How this script fits in the pipeline
+
+`01_incidence_pipeline.Rmd` sources this file and calls
+`run_voronoi_pipeline()`; it is not run on its own. If
+`voronoi_data_2017_2025_completo.xlsx` already exists in the intermediates
+folder **and was computed from exactly the same input table** (checked with a
+fingerprint saved next to it), it is loaded without rerunning the slow Voronoi
+computation. When the input changes (a new DHIS2 extract, new GPS, new
+populations), it is recomputed automatically, so stale populations are never
+reused. Set `RECALCULAR_VORONOI <- TRUE` in the config chunk of 01 to force it.
+
+### Methodology
+
+1. For each year, facilities with GPS coordinates build a Voronoi tessellation
+   clipped to the national boundary.
+2. WorldPop rasters sum population within each Voronoi cell.
+3. Facilities without GPS get `NA`; later filled by official census population.
+4. A provincial bias correction scales Voronoi estimates to the census.
+5. `population_definitiva` = official population if available, else
+   bias-corrected Voronoi estimate.
+
+**Input:** `intermediates/df_cases_anual_GPS.xlsx`, written by 01 (Section 6)
+from official populations only.
+
+**Output:** `intermediates/voronoi_data_2017_2025_completo.xlsx` and
+`intermediates/voronoi_input_fingerprint.txt`.
+
+---
+
+## A — Libraries
+
+```{r libraries}
+# functions.R must sit in the same folder as this script (it is already loaded
+# when 01 sources this file).
+if (!exists("make_output_dirs")) source("functions.R")
+
+# sf, deldir, raster and exactextractr are called with pkg:: and deliberately
+# not attached: raster::select() would otherwise mask dplyr::select() in every
+# script run afterwards in the same R session.
+for (p in c("sf", "deldir", "raster", "exactextractr"))
+  if (!requireNamespace(p, quietly = TRUE))
+    stop("Package '", p, "' is needed for the Voronoi populations. ",
+         "Run install_packages.R.", call. = FALSE)
+```
+
+---
+
+## B — Shared helpers
+
+```{r helpers}
+# ── Voronoi tessellation ──────────────────────────────────────────────────────
+create_voronoi_map <- function(points, boundary) {
+  if (!inherits(points, "sf")) stop("'points' must be an sf object.")
+
+  points_proj   <- sf::st_transform(points,   32736)
+  boundary_proj <- sf::st_transform(boundary, 32736)
+  coords        <- sf::st_coordinates(points_proj)
+
+  if (nrow(coords) < 3) {
+    warning("Fewer than 3 points: Voronoi tessellation skipped.")
+    return(NULL)
+  }
+
+  vor          <- deldir::deldir(coords[, 1], coords[, 2])
+  vor_polygons <- deldir::tile.list(vor)
+
+  poly_list <- lapply(vor_polygons, function(tile) {
+    crds <- cbind(tile$x, tile$y)
+    crds <- rbind(crds, crds[1, ])
+    sf::st_polygon(list(crds))
+  })
+
+  voronoi_sf      <- sf::st_sf(geometry = sf::st_sfc(poly_list, crs = 32736))
+  voronoi_clipped <- sf::st_intersection(voronoi_sf, boundary_proj)
+  sf::st_transform(voronoi_clipped, 4326)
+}
+
+# ── Fingerprint of a table's content ─────────────────────────────────────────
+# Used to detect whether the Voronoi input changed since the saved result was
+# computed.
+huella_datos <- function(df) {
+  tf <- tempfile(fileext = ".rds")
+  on.exit(unlink(tf))
+  saveRDS(as.data.frame(df), tf, compress = FALSE)
+  unname(tools::md5sum(tf))
+}
+```
+
+---
+
+## C — `run_voronoi_pipeline()`
+
+This is the main entry point. `01_incidence_pipeline.Rmd` calls this function
+automatically. It returns the Voronoi data frame invisibly.
+
+**Arguments:**
+
+- `ruta_inputs`  — folder containing `df_cases_anual_GPS.xlsx`
+- `ruta_salida`  — intermediates folder (output)
+- `ruta_boundary`— path to national boundary shapefile
+- `ruta_worldpop`— folder containing WorldPop rasters
+- `anos`         — integer vector of years to process
+- `force_rerun`  — `TRUE` always recomputes. `FALSE` (default) reuses the saved
+  result only when it was computed from exactly the same input table.
+
+```{r run_voronoi_pipeline}
+run_voronoi_pipeline <- function(
+    ruta_inputs,
+    ruta_salida,
+    ruta_boundary,
+    ruta_worldpop,
+    anos         = ANO_INICIO:ANO_FIN_DATOS,
+    force_rerun  = FALSE
+) {
+
+  out_file  <- file.path(ruta_salida, "voronoi_data_2017_2025_completo.xlsx")
+  hash_file <- file.path(ruta_salida, "voronoi_input_fingerprint.txt")
+
+  # ── Load input data with POPULATION ─────────────────────────────────────────
+  in_file <- file.path(ruta_inputs, "df_cases_anual_GPS.xlsx")
+  exigir_fichero(in_file, "Voronoi input (df_cases_anual_GPS.xlsx)",
+                 "run 01_incidence_pipeline.Rmd, which writes it (Section 6)")
+  incidence_data <- readxl::read_excel(in_file)
+  huella <- huella_datos(incidence_data)
+
+  # ── Short-circuit: reuse the saved output if its input is unchanged ─────────
+  if (!force_rerun && file.exists(out_file) && file.exists(hash_file) &&
+      identical(readLines(hash_file, warn = FALSE), huella)) {
+    cat("OK - Voronoi populations already computed from these same inputs;",
+        "loading them from disk.\n  ", out_file, "\n")
+    return(invisible(readxl::read_xlsx(out_file)))
+  }
+
+  cat("\n=== VORONOI POPULATION PIPELINE (10-20 minutes) ===\n")
+  cat("  Output will be written to:", out_file, "\n\n")
+
+  dir.create(ruta_salida, showWarnings = FALSE, recursive = TRUE)
+
+  stopifnot(
+    "df_cases_anual_GPS.xlsx must contain all required columns" =
+      all(c("US", "Distrito", "Provincia", "Ano",
+            "Annual_Cases", "Population",
+            "Latitude", "Longitude") %in% names(incidence_data))
+  )
+
+  cat("Input data loaded:", nrow(incidence_data), "rows\n")
+  cat("  - Unique facilities:", n_distinct(incidence_data$US), "\n")
+  cat("  - Years:", paste(sort(unique(incidence_data$Ano)), collapse = ", "), "\n")
+  cat("  - With official Population:", sum(!is.na(incidence_data$Population)), "rows\n")
+  cat("  - With GPS coords:", sum(!is.na(incidence_data$Latitude)), "rows\n\n")
+
+  # ── National boundary ───────────────────────────────────────────────────────
+  exigir_fichero(ruta_boundary, "national boundary shapefile (ADM0)",
+                 "set ruta_boundary in the config chunk of 01 (or of this script)")
+  moz_shape <- sf::st_read(ruta_boundary, quiet = TRUE) %>% sf::st_union()
+
+  # ── Year-by-year Voronoi loop ───────────────────────────────────────────────
+  lista_voronoi <- list()
+
+  for (ano in anos) {
+    cat("-- Processing year", ano, "--\n")
+
+    datos_ano     <- incidence_data %>% filter(Ano == ano)
+    datos_con_gps <- datos_ano %>% filter(!is.na(Latitude), !is.na(Longitude))
+    datos_sin_gps <- datos_ano %>% filter(is.na(Latitude) | is.na(Longitude))
+
+    cat("  Total US:", nrow(datos_ano),
+        "| With GPS:", nrow(datos_con_gps),
+        "| Without GPS:", nrow(datos_sin_gps), "\n")
+
+    voronoi_sf      <- NULL
+    pop_voronoi_vec <- rep(NA_real_, nrow(datos_con_gps))
+
+    # ── Voronoi tessellation for facilities with GPS ──────────────────────────
+    if (nrow(datos_con_gps) >= 3) {
+      unique_pts <- datos_con_gps %>%
+        distinct(US, Distrito, Provincia, Latitude, Longitude) %>%
+        sf::st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+
+      voronoi_sf <- tryCatch(
+        create_voronoi_map(unique_pts, moz_shape),
+        error = function(e) {
+          warning("Voronoi failed for year ", ano, ": ", conditionMessage(e))
+          NULL
+        }
+      )
+
+      # ── Extract WorldPop population within each Voronoi cell ────────────────
+      if (!is.null(voronoi_sf)) {
+        raster_path <- file.path(
+          ruta_worldpop,
+          paste0("moz_pop_", ano, "_CN_100m_R2025A_v1.tif")
+        )
+
+        if (file.exists(raster_path)) {
+          pop_raster      <- raster::raster(raster_path)
+          pts_sf          <- datos_con_gps %>%
+            sf::st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326)
+          pop_per_voronoi <- exactextractr::exact_extract(pop_raster, voronoi_sf,
+                                                          "sum", progress = FALSE)
+          pts_joined      <- sf::st_join(pts_sf,
+                                         voronoi_sf %>%
+                                           mutate(pop_voronoi = pop_per_voronoi))
+          pop_voronoi_vec <- pts_joined$pop_voronoi
+        } else {
+          warning("WorldPop raster not found: ", raster_path,
+                  " -- no Voronoi population for ", ano, ".")
+        }
+      }
+    }
+
+    # ── Bind GPS and non-GPS facilities ───────────────────────────────────────
+    voronoi_con_gps <- datos_con_gps %>%
+      mutate(Ano = ano, population_voronoi = pop_voronoi_vec, tiene_gps = TRUE)
+    voronoi_sin_gps <- datos_sin_gps %>%
+      mutate(Ano = ano, population_voronoi = NA_real_, tiene_gps = FALSE)
+
+    voronoi_ano <- bind_rows(voronoi_con_gps, voronoi_sin_gps) %>%
+      # ── Relative error of the Voronoi estimate ──────────────────────────────
+      # Measured against the official population, which is already present in
+      # the input data and carried forward unchanged.
+      mutate(
+        error_rel = if_else(
+          tiene_gps & !is.na(Population) & Population > 0 & !is.na(population_voronoi),
+          (population_voronoi - Population) / Population * 100,
+          NA_real_
+        )
+      )
+
+    cat("    - Voronoi estimates computed:", sum(!is.na(voronoi_ano$population_voronoi)), "\n")
+
+    # ── Provincial bias correction ────────────────────────────────────────────
+    # Median relative error per province, used below to rescale the estimates.
+    bias_prov <- voronoi_ano %>%
+      filter(!is.na(error_rel)) %>%
+      group_by(Provincia) %>%
+      summarise(median_error_pct = median(error_rel, na.rm = TRUE),
+                .groups = "drop")
+
+    voronoi_ano <- voronoi_ano %>%
+      left_join(bias_prov, by = "Provincia") %>%
+      mutate(
+        # Divide by (1 + median error) so the correction removes the bias
+        # rather than compounding it.
+        population_estimada = if_else(
+          tiene_gps & !is.na(population_voronoi) & !is.na(median_error_pct),
+          population_voronoi / (1 + median_error_pct / 100),
+          population_voronoi
+        ),
+        # Official population first, then the bias-corrected Voronoi estimate.
+        population_definitiva = coalesce(
+          if_else(Population > 0, Population, NA_real_),
+          population_estimada
+        )
+      )
+
+    lista_voronoi[[as.character(ano)]] <- voronoi_ano
+    cat("    - With definitive population:",
+        sum(!is.na(voronoi_ano$population_definitiva)), "\n\n")
+  }
+
+  voronoi_todos <- bind_rows(lista_voronoi)
+
+  cat("\n=== VORONOI PIPELINE COMPLETE ===\n")
+  cat("Total rows:", nrow(voronoi_todos),
+      "| with GPS:", sum(voronoi_todos$tiene_gps, na.rm = TRUE),
+      "| without GPS:", sum(!voronoi_todos$tiene_gps, na.rm = TRUE), "\n")
+
+  writexl::write_xlsx(voronoi_todos, out_file)
+  writeLines(huella, hash_file)
+  cat("\nOK - voronoi_data_2017_2025_completo.xlsx written to:", ruta_salida, "\n")
+
+  invisible(voronoi_todos)
+}
+```
+
+---
